@@ -78,12 +78,34 @@ class NabilEmailParser:
     """Parse labelled Nabil alerts from HTML, with plain-text fallback."""
 
     _LABELS = {
-        "transaction_date": r"Transaction\s+Date",
-        "transaction_type": r"Transaction\s+Type",
-        "transaction_amount": r"Transaction\s+Amount",
-        "available_balance": r"Available\s+Balance",
-        "remarks": r"Remarks?",
-        "account_number": r"(?:Account\s+(?:Number|No\.?))",
+        "transaction_date": r"Transaction\s+Date|Txn\s+Date|Date",
+        "transaction_type": r"Transaction\s+Type|Txn\s+Type|Dr/?Cr",
+        "transaction_amount": r"Transaction\s+Amount|Txn\s+Amount|Amount",
+        "available_balance": r"Available\s+Balance|Balance",
+        "remarks": r"Remarks?|Description|Particulars",
+        "account_number": r"(?:Account\s+(?:Number|No\.?|#)|A/C\s*(?:No\.?|Number))",
+    }
+
+    _TABLE_KEY_ALIASES = {
+        "transactiondate": "transaction_date",
+        "txndate": "transaction_date",
+        "date": "transaction_date",
+        "transactiontype": "transaction_type",
+        "txntype": "transaction_type",
+        "type": "transaction_type",
+        "drcr": "transaction_type",
+        "transactionamount": "transaction_amount",
+        "txnamount": "transaction_amount",
+        "amount": "transaction_amount",
+        "availablebalance": "available_balance",
+        "balance": "available_balance",
+        "remarks": "remarks",
+        "remark": "remarks",
+        "description": "remarks",
+        "particulars": "remarks",
+        "accountnumber": "account_number",
+        "accountno": "account_number",
+        "acno": "account_number",
     }
 
     def parse(
@@ -101,16 +123,24 @@ class NabilEmailParser:
             values = {name: self._extract_value(text, label) for name, label in self._LABELS.items()}
         elif not values.get("account_number"):
             account_match = re.search(
-                r"account\s+(?:number|no\.?)\s*:?[ \t]+([0-9#]+)", text, re.IGNORECASE,
+                r"(?:account\s+(?:number|no\.?|#)|a/c\s*(?:no\.?|number))\s*:?[ \t]*([0-9#*xX-]{4,})",
+                text,
+                re.IGNORECASE,
             )
             values["account_number"] = account_match.group(1) if account_match else None
 
         timestamp = self._parse_datetime(self._required(values, "transaction_date"))
-        transaction_type = self._required(values, "transaction_type").strip().lower()
-        if transaction_type not in {"credit", "debit"}:
-            raise ValueError(f"Unsupported transaction type: {transaction_type}")
+        raw_type = self._required(values, "transaction_type").strip().lower()
+        if raw_type in {"credit", "cr", "deposit", "deposited"}:
+            is_credit = True
+        elif raw_type in {"debit", "dr", "withdraw", "withdrawal", "withdrawn"}:
+            is_credit = False
+        else:
+            raise ValueError(f"Unsupported transaction type: {raw_type}")
 
         amount = self._parse_decimal(self._required(values, "transaction_amount"))
+        if amount <= 0:
+            raise ValueError(f"Invalid non-positive transaction amount: {amount}")
         balance_text = values.get("available_balance")
         balance = self._parse_decimal(balance_text) if balance_text else None
         remarks = (values.get("remarks") or "").strip()
@@ -118,7 +148,7 @@ class NabilEmailParser:
 
         return NabilEmailAlert(
             transaction_timestamp=timestamp,
-            is_credit=transaction_type == "credit",
+            is_credit=is_credit,
             amount=amount,
             balance_after=balance,
             remarks=remarks,
@@ -137,18 +167,17 @@ class NabilEmailParser:
     def _extract_table_values(cls, body: str) -> dict[str, str | None] | None:
         parser = _TableParser()
         parser.feed(body)
-        normalized_labels = {re.sub(r"[^a-z]", "", value.lower()): name for name, value in {
-            "transaction_date": "Transaction Date",
-            "transaction_type": "Transaction Type",
-            "transaction_amount": "Transaction Amount",
-            "available_balance": "Available Balance",
-            "remarks": "Remarks",
-            "account_number": "Account Number",
-        }.items()}
 
+        # 1. Horizontal header + value row layout
         for index, row in enumerate(parser.rows):
-            row_keys = [normalized_labels.get(re.sub(r"[^a-z]", "", cell.lower())) for cell in row]
-            if all(key in row_keys for key in ("transaction_date", "transaction_type", "transaction_amount", "available_balance", "remarks")):
+            row_keys = [
+                cls._TABLE_KEY_ALIASES.get(re.sub(r"[^a-z]", "", cell.lower()))
+                for cell in row
+            ]
+            if all(
+                key in row_keys
+                for key in ("transaction_date", "transaction_type", "transaction_amount")
+            ):
                 if index + 1 >= len(parser.rows):
                     continue
                 values_row = parser.rows[index + 1]
@@ -158,12 +187,24 @@ class NabilEmailParser:
                         values[key] = values_row[position]
                 return values
 
+        # 2. Vertical 2-column key-value table layout
+        kv_values: dict[str, str | None] = {key: None for key in cls._LABELS}
+        matched_kv = False
+        for row in parser.rows:
+            if len(row) >= 2:
+                norm_key = cls._TABLE_KEY_ALIASES.get(re.sub(r"[^a-z]", "", row[0].lower()))
+                if norm_key and kv_values.get(norm_key) is None:
+                    kv_values[norm_key] = row[1]
+                    matched_kv = True
+        if matched_kv and kv_values.get("transaction_date") and kv_values.get("transaction_amount"):
+            return kv_values
+
         return None
 
     @classmethod
     def _extract_value(cls, text: str, label: str) -> str | None:
         all_labels = "|".join(cls._LABELS.values())
-        pattern = rf"(?:^|\n|\r|>)\s*{label}\s*:?\s*(.*?)\s*(?=(?:{all_labels})\s*:?\s*|$)"
+        pattern = rf"(?:^|\n|\r|>)\s*(?:{label})\s*:?\s*(.*?)\s*(?=(?:{all_labels})\s*:?\s*|$)"
         match = re.search(pattern, text, re.IGNORECASE | re.DOTALL)
         if match:
             return " ".join(match.group(1).split())
@@ -178,16 +219,31 @@ class NabilEmailParser:
 
     @staticmethod
     def _parse_datetime(value: str) -> datetime:
-        normalized = value.strip().replace("Z", "+00:00")
+        cleaned = " ".join(value.strip().split())
+        normalized = cleaned.replace("Z", "+00:00")
         for candidate in (normalized, normalized.replace("/", "-")):
             try:
                 result = datetime.fromisoformat(candidate)
                 return result if result.tzinfo else result.replace(tzinfo=timezone.utc)
             except ValueError:
                 continue
-        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M"):
+        for fmt in (
+            "%Y-%m-%d %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y/%m/%d %H:%M",
+            "%Y/%m/%d %H:%M:%S",
+            "%d-%m-%Y %H:%M",
+            "%d-%m-%Y %H:%M:%S",
+            "%d/%m/%Y %H:%M",
+            "%d/%m/%Y %H:%M:%S",
+            "%Y-%m-%d %I:%M %p",
+            "%d-%m-%Y %I:%M %p",
+            "%d %b %Y %H:%M",
+            "%d %b %Y %H:%M:%S",
+            "%d %b %Y %I:%M %p",
+        ):
             try:
-                return datetime.strptime(value.strip(), fmt).replace(tzinfo=timezone.utc)
+                return datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
             except ValueError:
                 pass
         raise ValueError(f"Invalid transaction date: {value}")
@@ -195,7 +251,9 @@ class NabilEmailParser:
     @staticmethod
     def _parse_decimal(value: str) -> Decimal:
         try:
-            return Decimal(value.replace(",", "").strip())
+            cleaned = re.sub(r"^(?:NPR|NRs\.?|Rs\.?|USD|INR)\s*", "", value.strip(), flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s*(?:NPR|NRs\.?|Rs\.?|USD|INR)\.?$", "", cleaned, flags=re.IGNORECASE)
+            return Decimal(cleaned.replace(",", "").strip())
         except (InvalidOperation, AttributeError) as exc:
             raise ValueError(f"Invalid monetary value: {value}") from exc
 

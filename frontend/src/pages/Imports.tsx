@@ -37,7 +37,11 @@ interface ImportRecord {
   currency: string | null;
   rows_read: number;
   rows_inserted: number;
+  reconciled_rows?: number;
+  updated_rows?: number;
   duplicate_rows: number;
+  invalid_rows?: number;
+  ambiguous_rows?: number;
   total_debit: string | null;
   total_credit: string | null;
   reconciliation_status: string;
@@ -167,8 +171,10 @@ export const Imports: React.FC = () => {
           {gmailResult.gmail_message_records_reset !== undefined && <span>Processing records reset: <strong>{gmailResult.gmail_message_records_reset}</strong></span>}
           <span>Emails found: <strong>{gmailResult.emails_found}</strong></span>
           <span>Imported: <strong>{gmailResult.transactions_imported ?? gmailResult.new_transactions}</strong></span>
-          <span>Matched existing: <strong>{gmailResult.matched_existing_transactions ?? 0}</strong></span>
+          <span>Reconciled: <strong>{gmailResult.matched_existing_transactions ?? 0}</strong></span>
+          <span>Updated: <strong>{gmailResult.updated_transactions ?? 0}</strong></span>
           <span>Duplicates: <strong>{gmailResult.transaction_duplicates ?? gmailResult.duplicates_skipped}</strong></span>
+          <span>Ambiguous: <strong style={{ color: gmailResult.ambiguous ? '#f59e0b' : undefined }}>{gmailResult.ambiguous ?? 0}</strong></span>
           <span>Failed: <strong style={{ color: gmailResult.failed ? 'var(--error)' : 'var(--success)' }}>{gmailResult.failed}</strong></span>
         </div>}
         {gmailResult?.failures?.length > 0 && <div className="import-error" style={{ marginTop: '0.8rem' }}>
@@ -265,6 +271,14 @@ export const Imports: React.FC = () => {
                       <div>
                         <div className="detail-label">Rows Read</div>
                         <div className="detail-value">{imp.rows_read}</div>
+                      </div>
+                      <div>
+                        <div className="detail-label">Reconciled / Updated</div>
+                        <div className="detail-value">{imp.reconciled_rows ?? 0} / {imp.updated_rows ?? 0}</div>
+                      </div>
+                      <div>
+                        <div className="detail-label">Invalid / Ambiguous</div>
+                        <div className="detail-value">{imp.invalid_rows ?? 0} / {imp.ambiguous_rows ?? 0}</div>
                       </div>
                       {imp.reconciliation_difference != null && parseFloat(imp.reconciliation_difference) !== 0 && (
                         <div>

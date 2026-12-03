@@ -68,8 +68,11 @@ class StatementImport(Base):
     rows_read: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     rows_parsed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     rows_inserted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reconciled_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     duplicate_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     invalid_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ambiguous_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     total_debit: Mapped[Decimal | None] = mapped_column(
         Numeric(precision=18, scale=2), nullable=True

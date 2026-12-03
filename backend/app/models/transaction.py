@@ -94,6 +94,7 @@ class Transaction(Base):
     payment_method: Mapped[str | None] = mapped_column(String(30), nullable=True)
 
     raw_payload: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    source_provenance: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

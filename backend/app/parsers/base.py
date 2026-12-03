@@ -24,6 +24,10 @@ class ParsedTransaction:
     raw_payload: Optional[dict[str, Any]] = None
     # Additional fields for fingerprinting
     channel: Optional[str] = None
+    # Validation / review metadata (optional, backward-compatible)
+    needs_review: bool = False
+    validation_error: Optional[str] = None
+    currency: Optional[str] = None
 
 
 @dataclass
@@ -42,6 +46,8 @@ class ParsedStatement:
     transactions: list[ParsedTransaction] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    is_descending: Optional[bool] = None
+    invalid_transactions: list[dict[str, Any]] = field(default_factory=list)
 
 
 class StatementParser(ABC):

@@ -23,6 +23,35 @@ router = APIRouter()
 MAX_FILE_SIZE = 10 * 1024 * 1024
 
 
+def _to_import_response(si: StatementImport) -> ImportResultResponse:
+    return ImportResultResponse(
+        import_id=si.id,
+        source=si.source.value,
+        status=si.status.value,
+        filename=si.filename,
+        period_from=si.period_from,
+        period_to=si.period_to,
+        opening_balance=si.opening_balance,
+        closing_balance=si.closing_balance,
+        currency=si.currency,
+        rows_read=si.rows_read,
+        rows_parsed=si.rows_parsed,
+        rows_inserted=si.rows_inserted,
+        reconciled_rows=getattr(si, "reconciled_rows", 0) or 0,
+        updated_rows=getattr(si, "updated_rows", 0) or 0,
+        duplicate_rows=si.duplicate_rows,
+        invalid_rows=si.invalid_rows,
+        ambiguous_rows=getattr(si, "ambiguous_rows", 0) or 0,
+        total_debit=si.total_debit,
+        total_credit=si.total_credit,
+        reconciliation_status=si.reconciliation_status.value,
+        reconciliation_difference=si.reconciliation_difference,
+        error_message=si.error_message,
+        row_errors=si.row_errors,
+        created_at=si.created_at,
+    )
+
+
 @router.post("/upload", response_model=ImportResultResponse)
 async def upload_statement(
     source: str = Form(...),
@@ -121,28 +150,7 @@ async def upload_statement(
         file_bytes=file_bytes,
     )
 
-    return ImportResultResponse(
-        import_id=result.id,
-        source=result.source.value,
-        status=result.status.value,
-        filename=result.filename,
-        period_from=result.period_from,
-        period_to=result.period_to,
-        opening_balance=result.opening_balance,
-        closing_balance=result.closing_balance,
-        currency=result.currency,
-        rows_read=result.rows_read,
-        rows_parsed=result.rows_parsed,
-        rows_inserted=result.rows_inserted,
-        duplicate_rows=result.duplicate_rows,
-        invalid_rows=result.invalid_rows,
-        total_debit=result.total_debit,
-        total_credit=result.total_credit,
-        reconciliation_status=result.reconciliation_status.value,
-        reconciliation_difference=result.reconciliation_difference,
-        error_message=result.error_message,
-        created_at=result.created_at,
-    )
+    return _to_import_response(result)
 
 
 @router.get("/", response_model=list[ImportResultResponse])
@@ -153,31 +161,7 @@ def list_imports(db: Session = Depends(get_db)):
         .order_by(StatementImport.created_at.desc())
         .all()
     )
-    return [
-        ImportResultResponse(
-            import_id=si.id,
-            source=si.source.value,
-            status=si.status.value,
-            filename=si.filename,
-            period_from=si.period_from,
-            period_to=si.period_to,
-            opening_balance=si.opening_balance,
-            closing_balance=si.closing_balance,
-            currency=si.currency,
-            rows_read=si.rows_read,
-            rows_parsed=si.rows_parsed,
-            rows_inserted=si.rows_inserted,
-            duplicate_rows=si.duplicate_rows,
-            invalid_rows=si.invalid_rows,
-            total_debit=si.total_debit,
-            total_credit=si.total_credit,
-            reconciliation_status=si.reconciliation_status.value,
-            reconciliation_difference=si.reconciliation_difference,
-            error_message=si.error_message,
-            created_at=si.created_at,
-        )
-        for si in stmt_imports
-    ]
+    return [_to_import_response(si) for si in stmt_imports]
 
 
 @router.get("/{import_id}", response_model=ImportResultResponse)
@@ -189,25 +173,4 @@ def get_import(import_id: uuid.UUID, db: Session = Depends(get_db)):
     if not stmt_import:
         raise HTTPException(status_code=404, detail="Import not found")
 
-    return ImportResultResponse(
-        import_id=stmt_import.id,
-        source=stmt_import.source.value,
-        status=stmt_import.status.value,
-        filename=stmt_import.filename,
-        period_from=stmt_import.period_from,
-        period_to=stmt_import.period_to,
-        opening_balance=stmt_import.opening_balance,
-        closing_balance=stmt_import.closing_balance,
-        currency=stmt_import.currency,
-        rows_read=stmt_import.rows_read,
-        rows_parsed=stmt_import.rows_parsed,
-        rows_inserted=stmt_import.rows_inserted,
-        duplicate_rows=stmt_import.duplicate_rows,
-        invalid_rows=stmt_import.invalid_rows,
-        total_debit=stmt_import.total_debit,
-        total_credit=stmt_import.total_credit,
-        reconciliation_status=stmt_import.reconciliation_status.value,
-        reconciliation_difference=stmt_import.reconciliation_difference,
-        error_message=stmt_import.error_message,
-        created_at=stmt_import.created_at,
-    )
+    return _to_import_response(stmt_import)

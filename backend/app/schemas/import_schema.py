@@ -21,13 +21,17 @@ class ImportResultResponse(BaseModel):
     rows_read: int
     rows_parsed: int
     rows_inserted: int
+    reconciled_rows: int = 0
+    updated_rows: int = 0
     duplicate_rows: int
     invalid_rows: int
+    ambiguous_rows: int = 0
     total_debit: Optional[Decimal] = None
     total_credit: Optional[Decimal] = None
     reconciliation_status: str
     reconciliation_difference: Optional[Decimal] = None
     error_message: Optional[str] = None
+    row_errors: Optional[dict] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

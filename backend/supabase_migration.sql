@@ -72,8 +72,11 @@ CREATE TABLE IF NOT EXISTS statement_imports (
   rows_read                 INTEGER NOT NULL DEFAULT 0,
   rows_parsed               INTEGER NOT NULL DEFAULT 0,
   rows_inserted             INTEGER NOT NULL DEFAULT 0,
+  reconciled_rows           INTEGER NOT NULL DEFAULT 0,
+  updated_rows              INTEGER NOT NULL DEFAULT 0,
   duplicate_rows            INTEGER NOT NULL DEFAULT 0,
   invalid_rows              INTEGER NOT NULL DEFAULT 0,
+  ambiguous_rows            INTEGER NOT NULL DEFAULT 0,
   total_debit               NUMERIC(18,2),
   total_credit              NUMERIC(18,2),
   reconciliation_difference NUMERIC(18,2),
@@ -117,6 +120,7 @@ CREATE TABLE IF NOT EXISTS transactions (
   is_manual                 BOOLEAN NOT NULL DEFAULT FALSE,
   payment_method            VARCHAR(30),
   raw_payload               JSONB,
+  source_provenance         JSONB,
   created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
 
@@ -173,7 +177,7 @@ CREATE TABLE IF NOT EXISTS alembic_version (
 
 -- Mark as current with the latest migration
 INSERT INTO alembic_version (version_num)
-VALUES ('b6c8e0f4a2d1')
+VALUES ('d8e0f2a4b6c8')
 ON CONFLICT DO NOTHING;
 
 

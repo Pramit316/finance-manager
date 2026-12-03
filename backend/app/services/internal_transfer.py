@@ -31,7 +31,7 @@ _ESEWA_LOAD_RE = re.compile(r"eSewa\s+Load\s+(\d+)", re.IGNORECASE)
 # Descriptions that indicate an incoming transfer from Nabil on the eSewa side.
 _ESEWA_FROM_NABIL_RE = re.compile(r"Money\s+transferred\s+from\s+NABIL", re.IGNORECASE)
 _TRANSFER_DESCRIPTION_RE = re.compile(
-    r"\b(?:IBFT|ACCOUNTFT|ACCOUNT\s*FT|FUND\s+TRANSFER|TRANSFER)\b",
+    r"\b(?:IBFT|ACCOUNTFT|ACCOUNT\s*FT|FUND\s+TRANSFER|TRANSFER|CONNECTIPS|CIPS|NCHL|RTGS)\b",
     re.IGNORECASE,
 )
 
@@ -46,7 +46,9 @@ def _get_user_esewa_numbers(db: Session) -> dict[str, uuid.UUID]:
     return {acc.account_number: acc.id for acc in accounts}
 
 
-def match_internal_transfers(db: Session, date_tolerance_days: int = 2) -> dict:
+def match_internal_transfers(
+    db: Session, date_tolerance_days: int = 2, *, commit: bool = True
+) -> dict:
     """Find and atomically link internal transfers across accounts.
 
     Matching strategy:
@@ -178,30 +180,45 @@ def match_internal_transfers(db: Session, date_tolerance_days: int = 2) -> dict:
     # row may already have fallen through to generic INCOME. At least one side
     # must contain transfer evidence, while amount/date/account constraints keep
     # coincidental equal-value payments from becoming transfers.
-    candidates = [
+    eligible_unmatched = [
         txn for txn in unmatched
         if txn.id not in matched_ids
         and txn.transfer_group_id is None
         and txn.classification_source != "USER"
-        and _TRANSFER_DESCRIPTION_RE.search(txn.description_raw or "")
     ]
-    for debit in (txn for txn in candidates if txn.amount < 0):
+    unmatched_debits = [txn for txn in eligible_unmatched if txn.amount < 0]
+    unmatched_credits = [txn for txn in eligible_unmatched if txn.amount > 0]
+
+    for debit in unmatched_debits:
         if debit.id in matched_ids:
             continue
-        for credit in (txn for txn in candidates if txn.amount > 0):
-            if credit.id in matched_ids or debit.account_id == credit.account_id:
-                continue
-            if abs(debit.amount) != credit.amount:
-                continue
-            if abs((debit.transaction_date - credit.transaction_date).days) > date_tolerance_days:
-                continue
-            group_id = uuid.uuid4()
-            _confirm_pair(debit, credit, group_id)
-            matched_ids.add(debit.id)
-            matched_ids.add(credit.id)
-            matched_count += 2
-            new_groups += 1
-            break
+        debit_has_evidence = bool(_TRANSFER_DESCRIPTION_RE.search(debit.description_raw or ""))
+        qualifying_credits = [
+            credit
+            for credit in unmatched_credits
+            if credit.id not in matched_ids
+            and debit.account_id != credit.account_id
+            and abs(debit.amount) == credit.amount
+            and abs((debit.transaction_date - credit.transaction_date).days) <= date_tolerance_days
+            and (debit_has_evidence or bool(_TRANSFER_DESCRIPTION_RE.search(credit.description_raw or "")))
+        ]
+        if not qualifying_credits:
+            continue
+        # Prefer unique closest-date match; skip if genuinely ambiguous on the same closest day
+        min_diff = min(abs((debit.transaction_date - c.transaction_date).days) for c in qualifying_credits)
+        closest = [
+            c for c in qualifying_credits
+            if abs((debit.transaction_date - c.transaction_date).days) == min_diff
+        ]
+        if len(closest) != 1:
+            continue
+        credit = closest[0]
+        group_id = uuid.uuid4()
+        _confirm_pair(debit, credit, group_id)
+        matched_ids.add(debit.id)
+        matched_ids.add(credit.id)
+        matched_count += 2
+        new_groups += 1
 
     # ── 4. Generic fallback matching ───────────────────────────────────────────
     # For transactions already flagged as INTERNAL_TRANSFER by rules but not yet
@@ -235,7 +252,10 @@ def match_internal_transfers(db: Session, date_tolerance_days: int = 2) -> dict:
             new_groups += 1
             break
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
     return {
         "matched_transactions": matched_count,

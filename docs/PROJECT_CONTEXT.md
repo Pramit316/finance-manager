@@ -85,12 +85,31 @@ the selected date window versus the immediately preceding equivalent window.
 Dashboard category edits use the existing transaction classification update API
 and refresh analytics without a full page reload.
 
-NABIL PDF and Gmail alert imports use a cross-source duplicate matcher before
-Gmail insertion. It requires the same account, signed Decimal amount, and
-post-transaction balance, preferring the same calendar date and allowing a
-single-day fallback. Descriptions are supporting context only. A matched Gmail
-message is linked to the existing transaction with status
-`MATCHED_EXISTING_TRANSACTION`; it is not inserted as a second canonical row.
+NABIL PDF and Gmail alert imports use a shared cross-source reconciliation service
+(`backend/app/services/cross_source_reconciliation.py`) symmetrically across
+both ingestion paths (`import_service.py` and `gmail_ingestion.py`). Matching is
+strictly 1-to-1 within an account and currency, prioritizing reliable bank/payment
+references, then exact `(date, amount, balance_after)`, then `+-1` day
+`(amount, balance_after)`, and finally composite matching only when `balance_after`
+is missing and corroborated by description similarity. Ambiguous matches are
+flagged for review (`AMBIGUOUS` / `NEEDS_REVIEW`) rather than merged.
+Confirmed bank statement records are authoritative for amount, direction, posted
+date, running balance, and description while preserving Gmail `transaction_timestamp`,
+remarks, provenance (`Transaction.source_provenance`), and all user-defined
+categories/notes/overrides.
+
+Gmail sync paginates automatically across pages on initial/backfill syncs (stopping
+early on incremental syncs once a full already-processed page is reached), retries
+`FAILED` and `AMBIGUOUS` messages, and surfaces failures/ambiguous counts in the
+import summary.
+
+Nabil PDF parsing (`backend/app/parsers/nabil.py`) dynamically detects column
+x-boundaries from the table header row on each page (falling back to verified
+legacy coordinates when needed), supports `Withdraw`/`Debit` and `Deposit`/`Credit`
+headers, handles `0.00` in unused columns, detects ascending vs descending statement
+ordering, validates consecutive running balances, and never silently turns
+missing or invalid monetary values into `0.00` (only inferring from running
+balance when ordering and continuity are established; otherwise flagging for review).
 
 The authenticated Gmail reset-and-resync operation deletes only transactions
 whose source is `GMAIL_TRANSACTION_ALERT` and clears that connection's

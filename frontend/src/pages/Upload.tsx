@@ -112,17 +112,47 @@ export const Upload: React.FC = () => {
       )}
 
       {result && (
-        <div className="result-banner success mt-4 max-w-2xl">
-          <h3 style={{ color: 'var(--success)' }}>Import Successful</h3>
+        <div className={`result-banner ${result.status === 'FAILED' ? 'error' : 'success'} mt-4 max-w-2xl`}>
+          <h3 style={{ color: result.status === 'FAILED' ? 'var(--error)' : result.status === 'NEEDS_REVIEW' ? '#f59e0b' : 'var(--success)' }}>
+            {result.status === 'FAILED'
+              ? 'Import Failed'
+              : result.status === 'NEEDS_REVIEW'
+                ? 'Import Completed — Needs Review'
+                : 'Import Successful'}
+          </h3>
           
           <div className="stat-grid">
+            <div className="stat-item">
+              <div className="stat-label">Records Processed</div>
+              <div className="stat-value">{result.rows_read}</div>
+            </div>
             <div className="stat-item">
               <div className="stat-label">Transactions Inserted</div>
               <div className="stat-value">{result.rows_inserted}</div>
             </div>
             <div className="stat-item">
+              <div className="stat-label">Reconciled</div>
+              <div className="stat-value">{result.reconciled_rows ?? 0}</div>
+            </div>
+            <div className="stat-item">
+              <div className="stat-label">Updated</div>
+              <div className="stat-value">{result.updated_rows ?? 0}</div>
+            </div>
+            <div className="stat-item">
               <div className="stat-label">Duplicates Skipped</div>
               <div className="stat-value">{result.duplicate_rows}</div>
+            </div>
+            <div className="stat-item">
+              <div className="stat-label">Invalid / Failed</div>
+              <div className="stat-value" style={{ color: (result.invalid_rows ?? 0) > 0 ? 'var(--error)' : undefined }}>
+                {result.invalid_rows ?? 0}
+              </div>
+            </div>
+            <div className="stat-item">
+              <div className="stat-label">Ambiguous Review</div>
+              <div className="stat-value" style={{ color: (result.ambiguous_rows ?? 0) > 0 ? '#f59e0b' : undefined }}>
+                {result.ambiguous_rows ?? 0}
+              </div>
             </div>
             <div className="stat-item">
               <div className="stat-label">Total Deposits</div>
@@ -141,6 +171,12 @@ export const Upload: React.FC = () => {
           {result.reconciliation_status === 'FAILED' && (
             <div style={{ marginTop: '1rem', color: 'var(--error)' }}>
               <strong>Warning:</strong> Statement reconciliation failed. Difference: {result.reconciliation_difference} {result.currency}
+            </div>
+          )}
+
+          {result.error_message && (
+            <div style={{ marginTop: '0.75rem', color: 'var(--error)' }}>
+              <strong>Details:</strong> {result.error_message}
             </div>
           )}
           

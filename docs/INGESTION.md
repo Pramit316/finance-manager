@@ -4,8 +4,12 @@ Supported sources are isolated behind the parser registry in
 `backend/app/services/import_service.py`:
 
 - `ESEWA`: legacy XLS parser
-- `NABIL`: embedded-text PDF parser with Nabil-specific geometry
+- `NABIL`: embedded-text PDF parser with dynamic header-based column detection and Nabil geometry fallback
 - `STANDARD_CHARTERED`: embedded-text PDF table parser
+
+All automated ingestion paths (statement uploads and Gmail alert sync) route
+through the shared `cross_source_reconciliation.py` service so Gmail-first and
+statement-first ingestion converge to one canonical transaction per real event.
 
 ## Standard Chartered (Verified)
 

@@ -124,14 +124,23 @@ DETERMINISTIC_RULES: list[ClassificationRule] = [
         reason="Standard Chartered account fee",
         require_negative=True,
     ),
-    # Standard Chartered IBFT movements are not consumption until a counterpart
-    # or user classification establishes what the transfer represents.
+    # Standard Chartered / Nabil interbank transfer candidates are not consumption
+    # until a counterpart or user classification establishes what they represent.
     ClassificationRule(
-        r"\bIBFT\b",
+        r"\b(?:IBFT|CONNECTIPS|CIPS|NCHL|RTGS)\b",
         TransactionKind.INTERNAL_TRANSFER,
         category="Transfers",
         confidence=0.6,
-        reason="IBFT transfer candidate",
+        reason="Interbank transfer candidate",
+    ),
+    # Refunds / reversals (money returning to account, not genuine income)
+    ClassificationRule(
+        r"\b(?:REFUND|REVERSAL|CHARGEBACK)\b",
+        TransactionKind.REFUND,
+        category="Other",
+        confidence=0.85,
+        reason="Refund or reversal credit",
+        require_positive=True,
     ),
 
     # ── Internal transfer candidates ──────────────────────────────────
@@ -297,6 +306,14 @@ def classify_transaction(txn: Transaction, user_esewa_numbers: set[str] | None =
 
     Returns a dict of fields to update. Does not modify the transaction directly.
     """
+    if txn.amount is None or txn.amount == 0:
+        return {
+            "transaction_kind": TransactionKind.UNKNOWN,
+            "classification_source": "RULE",
+            "classification_confidence": 0.0,
+            "classification_reason": "Zero-amount transaction requires review",
+        }
+
     description = txn.description_raw or ""
 
     # ── eSewa Load ownership check ────────────────────────────────────────────
@@ -434,7 +451,7 @@ def classify_import_transactions(db: Session, statement_import_id: uuid.UUID) ->
     return {"classified": classified, "import_id": str(statement_import_id)}
 
 
-def run_classification(db: Session) -> dict:
+def run_classification(db: Session, *, commit: bool = True) -> dict:
     """Run classification on all non-user-classified transactions.
 
     Respects user overrides — transactions with classification_source='USER'
@@ -475,7 +492,10 @@ def run_classification(db: Session) -> dict:
         _apply_classification(txn, result)
         classified += 1
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
     return {
         "classified": classified,
@@ -484,7 +504,7 @@ def run_classification(db: Session) -> dict:
     }
 
 
-def repair_existing_classifications(db: Session) -> dict:
+def repair_existing_classifications(db: Session, *, commit: bool = True) -> dict:
     """Re-evaluate non-user transactions and fix incorrect classification.
 
     This handles two cases:
@@ -542,6 +562,9 @@ def repair_existing_classifications(db: Session) -> dict:
         txn.updated_at = datetime.now(timezone.utc)
         repaired += 1
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
     return {"repaired_transactions": repaired}
