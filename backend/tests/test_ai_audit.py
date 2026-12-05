@@ -315,3 +315,119 @@ def test_audit_scan_preview_approve_rollback_and_dismiss():
     finally:
         db.close()
         app.dependency_overrides.clear()
+
+
+def test_audit_ambiguous_match_date_filters_and_bulk_apply():
+    SessionLocal = _setup_client()
+    db = SessionLocal()
+    try:
+        nabil = Account(name="Nabil Main", institution="NABIL", account_type=AccountType.BANK, account_number="341002", currency="NPR")
+        esewa = Account(name="eSewa Wallet", institution="ESEWA", account_type=AccountType.WALLET, account_number="9800000002", currency="NPR")
+        db.add_all([nabil, esewa])
+        db.commit()
+
+        imp_n = StatementImport(
+            account_id=nabil.id, source=StatementSource.NABIL,
+            filename="nabil.pdf", file_hash="h_amb_n", status=ImportStatus.IMPORTED,
+        )
+        imp_e = StatementImport(
+            account_id=esewa.id, source=StatementSource.ESEWA,
+            filename="esewa.xls", file_hash="h_amb_e", status=ImportStatus.IMPORTED,
+        )
+        db.add_all([imp_n, imp_e])
+        db.commit()
+
+        # Ambiguous zero-amount Nabil row matching TWO same-day Gmail alerts sharing balance_after
+        ambig_zero = Transaction(
+            account_id=nabil.id, statement_import_id=imp_n.id, source=StatementSource.NABIL,
+            transaction_date=date(2026, 9, 10), description_raw="QR MERCHANT PAYMENT",
+            amount=Decimal("0.00"), currency="NPR", balance_after=Decimal("5000.00"),
+            source_row_number=1, transaction_hash="amb-zero-1",
+            transaction_kind=TransactionKind.UNKNOWN,
+        )
+        gm_a = Transaction(
+            account_id=nabil.id, source=StatementSource.GMAIL_TRANSACTION_ALERT,
+            transaction_date=date(2026, 9, 10), description_raw="ALERT 1",
+            amount=Decimal("-250.00"), debit_amount=Decimal("250.00"), currency="NPR",
+            balance_after=Decimal("5000.00"), transaction_hash="amb-gm-1",
+        )
+        gm_b = Transaction(
+            account_id=nabil.id, source=StatementSource.GMAIL_TRANSACTION_ALERT,
+            transaction_date=date(2026, 9, 10), description_raw="ALERT 2",
+            amount=Decimal("-400.00"), debit_amount=Decimal("400.00"), currency="NPR",
+            balance_after=Decimal("5000.00"), transaction_hash="amb-gm-2",
+        )
+
+        # Safely auto-fixable internal transfer pair on a different date
+        tx_out = Transaction(
+            account_id=nabil.id, statement_import_id=imp_n.id, source=StatementSource.NABIL,
+            transaction_date=date(2026, 9, 15), description_raw="eSewa Load 9800000001",
+            amount=Decimal("-600.00"), debit_amount=Decimal("600.00"), currency="NPR",
+            source_row_number=2, transaction_hash="bulk-x1",
+            transaction_kind=TransactionKind.EXPENSE,
+        )
+        tx_in = Transaction(
+            account_id=esewa.id, statement_import_id=imp_e.id, source=StatementSource.ESEWA,
+            transaction_date=date(2026, 9, 15), description_raw="Money transferred from NABIL BANK LTD.",
+            amount=Decimal("600.00"), credit_amount=Decimal("600.00"), currency="NPR",
+            source_row_number=1, transaction_hash="bulk-x2",
+            transaction_kind=TransactionKind.INCOME,
+        )
+        db.add_all([ambig_zero, gm_a, gm_b, tx_out, tx_in])
+        db.commit()
+
+        with (
+            patch.object(settings, "SUPABASE_URL", ""),
+            patch.object(settings, "SUPABASE_JWKS_URL", ""),
+            patch.object(settings, "SUPABASE_JWT_SECRET", ""),
+        ):
+            with TestClient(app) as client:
+                scan_res = client.post("/api/audit/scan")
+                assert scan_res.status_code == 200
+
+                all_res = client.get("/api/audit/findings?status=OPEN").json()
+                findings = all_res["findings"]
+                assert all_res["counts"]["manual_review"] >= 1
+                assert all_res["counts"]["auto_fixable"] >= 1
+
+                ambig_finding = next(f for f in findings if f["finding_type"] == "AMBIGUOUS_MATCH")
+                assert ambig_finding["can_auto_fix"] is False
+                assert ambig_finding["reversible"] is False
+                assert len(ambig_finding["candidate_transactions"]) == 2
+                assert all(c["source_label"] == "Gmail Bank Alert" for c in ambig_finding["candidate_transactions"])
+
+                xfer_finding = next(f for f in findings if f["finding_type"] == "INTERNAL_TRANSFER_CANDIDATE")
+                assert xfer_finding["can_auto_fix"] is True
+                assert xfer_finding["transaction"]["source_label"] == "Nabil Bank Statement"
+
+                # Date filtering excludes 2026-09-10 ambiguous finding when date_from=2026-09-14
+                filtered = client.get("/api/audit/findings?status=OPEN&date_from=2026-09-14&date_to=2026-09-16").json()["findings"]
+                assert all(f["id"] != ambig_finding["id"] for f in filtered)
+                assert any(f["id"] == xfer_finding["id"] for f in filtered)
+
+                # Single preview contains plain-English human_impacts
+                single_prev = client.post(f"/api/audit/findings/{xfer_finding['id']}/preview").json()
+                assert len(single_prev["human_impacts"]) >= 1
+
+                # Bulk preview & bulk approve apply compatible fixes and skip manual-review items
+                bulk_prev = client.post(
+                    "/api/audit/findings/bulk-preview",
+                    json={"finding_ids": [ambig_finding["id"], xfer_finding["id"]]},
+                )
+                assert bulk_prev.status_code == 200
+                bp = bulk_prev.json()
+                assert xfer_finding["id"] in bp["finding_ids"]
+                assert any(s["id"] == ambig_finding["id"] for s in bp["skipped"])
+                assert len(bp["human_impacts"]) >= 1
+
+                bulk_app = client.post(
+                    "/api/audit/findings/bulk-approve",
+                    json={"finding_ids": [ambig_finding["id"], xfer_finding["id"]]},
+                )
+                assert bulk_app.status_code == 200
+                ba = bulk_app.json()
+                assert ba["applied_count"] == 1
+                assert len(ba["skipped"]) == 1
+    finally:
+        db.close()
+        app.dependency_overrides.clear()

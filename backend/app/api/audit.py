@@ -3,23 +3,53 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.auth import verify_jwt
 from app.database import get_db
+from app.models.account import Account
 from app.models.audit import AuditFinding, AuditRevision
+from app.models.transaction import Transaction
 from app.services import audit_service
 
 router = APIRouter()
 
 
-def _finding_to_dict(f: AuditFinding) -> dict:
+class BulkFindingsRequest(BaseModel):
+    finding_ids: list[uuid.UUID]
+
+
+def _finding_to_dict(
+    f: AuditFinding,
+    *,
+    txn_map: dict[uuid.UUID, Transaction],
+    account_map: dict[uuid.UUID, Account],
+) -> dict:
+    primary_txn = txn_map.get(f.transaction_id) if f.transaction_id else None
+    related_txn = txn_map.get(f.related_transaction_id) if f.related_transaction_id else None
+    acc = account_map.get(f.account_id) if f.account_id else None
+
+    candidate_txns = []
+    for cid_str in (f.proposed_patch or {}).get("candidate_ids") or []:
+        try:
+            c_txn = txn_map.get(uuid.UUID(str(cid_str)))
+            if c_txn:
+                summary = audit_service.summarize_transaction_for_ui(c_txn, account_map)
+                if summary:
+                    candidate_txns.append(summary)
+        except ValueError:
+            continue
+
+    can_auto_fix = f.suggested_action not in ("REQUEST_REIMPORT", "REVIEW_MANUALLY")
     return {
         "id": str(f.id),
         "account_id": str(f.account_id) if f.account_id else None,
+        "account_name": acc.name if acc else None,
         "transaction_id": str(f.transaction_id) if f.transaction_id else None,
         "related_transaction_id": str(f.related_transaction_id) if f.related_transaction_id else None,
         "finding_type": f.finding_type,
@@ -28,22 +58,40 @@ def _finding_to_dict(f: AuditFinding) -> dict:
         "title": f.title,
         "explanation": f.explanation,
         "suggested_action": f.suggested_action,
+        "can_auto_fix": can_auto_fix,
+        "reversible": can_auto_fix,
         "proposed_patch": f.proposed_patch,
         "confidence": f.confidence,
         "detector_source": f.detector_source,
+        "transaction": audit_service.summarize_transaction_for_ui(primary_txn, account_map),
+        "related_transaction": audit_service.summarize_transaction_for_ui(related_txn, account_map),
+        "candidate_transactions": candidate_txns,
         "created_at": f.created_at.isoformat() if f.created_at else None,
         "updated_at": f.updated_at.isoformat() if f.updated_at else None,
     }
 
 
-def _revision_to_dict(r: AuditRevision) -> dict:
+def _revision_to_dict(
+    r: AuditRevision,
+    *,
+    account_map: Optional[dict[uuid.UUID, Account]] = None,
+    finding_map: Optional[dict[uuid.UUID, AuditFinding]] = None,
+) -> dict:
+    before_txns = (r.before_snapshot or {}).get("transactions") or []
+    after_txns = (r.after_snapshot or {}).get("transactions") or []
+    if account_map is not None:
+        before_txns = audit_service._enrich_serialized_txns(before_txns, account_map)
+        after_txns = audit_service._enrich_serialized_txns(after_txns, account_map)
+    finding = finding_map.get(r.finding_id) if finding_map else None
     return {
         "id": str(r.id),
         "finding_id": str(r.finding_id),
+        "finding_type": finding.finding_type if finding else None,
+        "title": finding.title if finding else None,
         "action_type": r.action_type,
         "status": r.status,
-        "before_snapshot": r.before_snapshot,
-        "after_snapshot": r.after_snapshot,
+        "before_snapshot": {**(r.before_snapshot or {}), "transactions": before_txns},
+        "after_snapshot": {**(r.after_snapshot or {}), "transactions": after_txns},
         "applied_by": r.applied_by,
         "applied_at": r.applied_at.isoformat() if r.applied_at else None,
         "rolled_back_at": r.rolled_back_at.isoformat() if r.rolled_back_at else None,
@@ -65,6 +113,8 @@ def list_findings(
     finding_type: Optional[str] = Query(None),
     severity: Optional[str] = Query(None),
     account_id: Optional[uuid.UUID] = Query(None),
+    date_from: Optional[date] = Query(None),
+    date_to: Optional[date] = Query(None),
     db: Session = Depends(get_db),
 ):
     q = db.query(AuditFinding)
@@ -79,9 +129,46 @@ def list_findings(
         q = q.filter(AuditFinding.account_id == account_id)
 
     items = q.order_by(AuditFinding.created_at.desc()).all()
+
+    account_map = {acc.id: acc for acc in db.query(Account).all()}
+    needed_txn_ids: set[uuid.UUID] = set()
+    for f in items:
+        if f.transaction_id:
+            needed_txn_ids.add(f.transaction_id)
+        if f.related_transaction_id:
+            needed_txn_ids.add(f.related_transaction_id)
+        for cid_str in (f.proposed_patch or {}).get("candidate_ids") or []:
+            try:
+                needed_txn_ids.add(uuid.UUID(str(cid_str)))
+            except ValueError:
+                pass
+
+    txn_map: dict[uuid.UUID, Transaction] = {}
+    if needed_txn_ids:
+        for t in db.query(Transaction).filter(Transaction.id.in_(needed_txn_ids)).all():
+            txn_map[t.id] = t
+
+    if date_from is not None or date_to is not None:
+        filtered: list[AuditFinding] = []
+        for f in items:
+            t = txn_map.get(f.transaction_id) if f.transaction_id else None
+            ref_date = t.transaction_date if t else f.created_at.date()
+            if date_from is not None and ref_date < date_from:
+                continue
+            if date_to is not None and ref_date > date_to:
+                continue
+            filtered.append(f)
+        items = filtered
+
     all_open = db.query(AuditFinding).filter(AuditFinding.status.in_(("OPEN", "PREVIEWED"))).all()
     counts = {
         "open": len(all_open),
+        "auto_fixable": sum(
+            1 for i in all_open if i.suggested_action not in ("REQUEST_REIMPORT", "REVIEW_MANUALLY")
+        ),
+        "manual_review": sum(
+            1 for i in all_open if i.suggested_action in ("REQUEST_REIMPORT", "REVIEW_MANUALLY")
+        ),
         "high": sum(1 for i in all_open if i.severity == "HIGH"),
         "medium": sum(1 for i in all_open if i.severity == "MEDIUM"),
         "low": sum(1 for i in all_open if i.severity == "LOW"),
@@ -89,9 +176,32 @@ def list_findings(
         "dismissed": db.query(AuditFinding).filter(AuditFinding.status == "DISMISSED").count(),
     }
     return {
-        "findings": [_finding_to_dict(f) for f in items],
+        "findings": [
+            _finding_to_dict(f, txn_map=txn_map, account_map=account_map) for f in items
+        ],
         "counts": counts,
     }
+
+
+@router.post("/findings/bulk-preview")
+def bulk_preview_findings(body: BulkFindingsRequest, db: Session = Depends(get_db)):
+    try:
+        return audit_service.bulk_preview_findings(db, body.finding_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/findings/bulk-approve")
+def bulk_approve_findings(
+    body: BulkFindingsRequest,
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    applied_by = str(user.get("sub")) if user and user.get("sub") else "local-development-user"
+    try:
+        return audit_service.bulk_approve_findings(db, body.finding_ids, applied_by=applied_by)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/findings/{finding_id}/preview")
@@ -111,7 +221,8 @@ def approve_finding(
     applied_by = str(user.get("sub")) if user and user.get("sub") else "local-development-user"
     try:
         revision = audit_service.approve_and_apply_finding(db, finding_id, applied_by=applied_by)
-        return _revision_to_dict(revision)
+        account_map = {acc.id: acc for acc in db.query(Account).all()}
+        return _revision_to_dict(revision, account_map=account_map)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -120,7 +231,8 @@ def approve_finding(
 def dismiss_finding(finding_id: uuid.UUID, db: Session = Depends(get_db)):
     try:
         finding = audit_service.dismiss_finding(db, finding_id)
-        return _finding_to_dict(finding)
+        account_map = {acc.id: acc for acc in db.query(Account).all()}
+        return _finding_to_dict(finding, txn_map={}, account_map=account_map)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -128,13 +240,26 @@ def dismiss_finding(finding_id: uuid.UUID, db: Session = Depends(get_db)):
 @router.get("/revisions")
 def list_revisions(db: Session = Depends(get_db)):
     revisions = db.query(AuditRevision).order_by(AuditRevision.applied_at.desc()).all()
-    return {"revisions": [_revision_to_dict(r) for r in revisions]}
+    account_map = {acc.id: acc for acc in db.query(Account).all()}
+    finding_ids = [r.finding_id for r in revisions]
+    finding_map = (
+        {f.id: f for f in db.query(AuditFinding).filter(AuditFinding.id.in_(finding_ids)).all()}
+        if finding_ids
+        else {}
+    )
+    return {
+        "revisions": [
+            _revision_to_dict(r, account_map=account_map, finding_map=finding_map)
+            for r in revisions
+        ]
+    }
 
 
 @router.post("/revisions/{revision_id}/rollback")
 def rollback_revision(revision_id: uuid.UUID, db: Session = Depends(get_db)):
     try:
         revision = audit_service.rollback_revision(db, revision_id)
-        return _revision_to_dict(revision)
+        account_map = {acc.id: acc for acc in db.query(Account).all()}
+        return _revision_to_dict(revision, account_map=account_map)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

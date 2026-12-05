@@ -34,6 +34,55 @@ from app.services.repair_service import _preserve_user_fields, _safe_decimal, _t
 logger = logging.getLogger(__name__)
 
 
+_SOURCE_LABELS = {
+    "NABIL": "Nabil Bank Statement",
+    "ESEWA": "eSewa Statement",
+    "STANDARD_CHARTERED": "Standard Chartered Statement",
+    "GMAIL_TRANSACTION_ALERT": "Gmail Bank Alert",
+    "MANUAL": "Manual Entry",
+}
+
+
+def format_source_label(source: Any) -> str:
+    val = source.value if hasattr(source, "value") else str(source or "")
+    return _SOURCE_LABELS.get(val, val or "Unknown Source")
+
+
+def summarize_transaction_for_ui(
+    txn: Optional[Transaction],
+    account_map: Optional[dict[uuid.UUID, Account]] = None,
+) -> Optional[dict[str, Any]]:
+    if txn is None:
+        return None
+    acc = account_map.get(txn.account_id) if account_map else None
+    src_val = txn.source.value if hasattr(txn.source, "value") else str(txn.source)
+    kind_val = (
+        txn.transaction_kind.value
+        if hasattr(txn.transaction_kind, "value")
+        else (str(txn.transaction_kind) if txn.transaction_kind else None)
+    )
+    return {
+        "id": str(txn.id),
+        "description": txn.description_raw,
+        "date": txn.transaction_date.isoformat() if txn.transaction_date else None,
+        "amount": str(txn.amount),
+        "debit_amount": str(txn.debit_amount) if txn.debit_amount is not None else None,
+        "credit_amount": str(txn.credit_amount) if txn.credit_amount is not None else None,
+        "currency": txn.currency,
+        "balance_after": str(txn.balance_after) if txn.balance_after is not None else None,
+        "source": src_val,
+        "source_label": format_source_label(src_val),
+        "transaction_kind": kind_val,
+        "category": txn.category,
+        "merchant": txn.merchant,
+        "account_id": str(txn.account_id),
+        "account_name": acc.name if acc else "Bank Account",
+        "institution": acc.institution if acc else None,
+        "is_manual": bool(txn.is_manual),
+        "classification_source": txn.classification_source,
+    }
+
+
 def _serialize_transaction(txn: Transaction) -> dict[str, Any]:
     data: dict[str, Any] = {}
     for col in txn.__table__.columns:
@@ -245,6 +294,32 @@ def scan_audit_findings(
                     f"will recover amount {gm.amount} and consolidate duplicate Gmail record."
                 )
                 confidence = 0.96
+            elif len(gmail_matches) > 1:
+                patch = {
+                    "candidate_ids": [str(g.id) for g in gmail_matches],
+                    "recovery_source": "ambiguous_gmail_balance_match",
+                }
+                key = ("AMBIGUOUS_MATCH", txn.id, None)
+                active_keys.add(key)
+                _, created = _upsert_open_finding(
+                    db,
+                    account_id=txn.account_id,
+                    transaction_id=txn.id,
+                    related_transaction_id=None,
+                    finding_type="AMBIGUOUS_MATCH",
+                    severity="HIGH",
+                    title=f"Multiple possible matches for zero-amount entry on {txn.transaction_date}",
+                    explanation=(
+                        f"Found {len(gmail_matches)} Gmail alerts with the same ending balance ({txn.balance_after}). "
+                        "Compare the candidates side by side before choosing how to update or ignore."
+                    ),
+                    suggested_action="REVIEW_MANUALLY",
+                    proposed_patch=patch,
+                    confidence=0.6,
+                )
+                if created:
+                    created_count += 1
+                continue
             else:
                 inferred = _try_infer_from_import_continuity(db, txn)
                 if inferred is not None and inferred != Decimal("0"):
@@ -276,7 +351,7 @@ def scan_audit_findings(
         if created:
             created_count += 1
 
-    # 2. Cross-source duplicates (Gmail <-> Statement)
+    # 2. Cross-source duplicates (Gmail <-> Statement) and ambiguous cross-source candidates
     claimed_stmt_ids: set[uuid.UUID] = set()
     for txn in txns:
         if txn.source != StatementSource.GMAIL_TRANSACTION_ALERT or txn.amount == Decimal("0"):
@@ -284,6 +359,40 @@ def scan_audit_findings(
         match_res = find_cross_source_match(
             db, _to_parsed(txn), txn.account_id, currency=txn.currency, excluded_ids=claimed_stmt_ids
         )
+        if match_res.is_ambiguous:
+            candidates = (
+                db.query(Transaction)
+                .filter(
+                    Transaction.account_id == txn.account_id,
+                    Transaction.source != StatementSource.GMAIL_TRANSACTION_ALERT,
+                    Transaction.source != StatementSource.MANUAL,
+                    Transaction.amount == txn.amount,
+                    Transaction.transaction_date >= txn.transaction_date - timedelta(days=1),
+                    Transaction.transaction_date <= txn.transaction_date + timedelta(days=1),
+                )
+                .all()
+            )
+            key = ("AMBIGUOUS_MATCH", txn.id, None)
+            active_keys.add(key)
+            _, created = _upsert_open_finding(
+                db,
+                account_id=txn.account_id,
+                transaction_id=txn.id,
+                related_transaction_id=candidates[0].id if candidates else None,
+                finding_type="AMBIGUOUS_MATCH",
+                severity="MEDIUM",
+                title=f"Possible duplicate alert ({txn.amount} on {txn.transaction_date})",
+                explanation=(
+                    "This Gmail alert matches more than one statement entry or lacks a unique ending balance. "
+                    "Review the candidate entries side by side before merging."
+                ),
+                suggested_action="REVIEW_MANUALLY",
+                proposed_patch={"candidate_ids": [str(c.id) for c in candidates], "reason": match_res.reason},
+                confidence=0.6,
+            )
+            if created:
+                created_count += 1
+            continue
         if match_res.transaction is not None and match_res.transaction.source in AUTHORITATIVE_STATEMENT_SOURCES:
             stmt_txn = match_res.transaction
             claimed_stmt_ids.add(stmt_txn.id)
@@ -592,12 +701,92 @@ def _apply_patch_in_session(
     )
 
 
+def _enrich_serialized_txns(
+    rows: list[dict[str, Any]], account_map: dict[uuid.UUID, Account]
+) -> list[dict[str, Any]]:
+    enriched: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        acc_id_raw = item.get("account_id")
+        acc = None
+        if acc_id_raw:
+            try:
+                acc = account_map.get(uuid.UUID(str(acc_id_raw)))
+            except ValueError:
+                acc = None
+        item["account_name"] = acc.name if acc else "Bank Account"
+        item["source_label"] = format_source_label(item.get("source"))
+        enriched.append(item)
+    return enriched
+
+
+def _compute_human_impacts(
+    before_summary: dict[str, Any],
+    after_summary: dict[str, Any],
+    deleted_count: int,
+    before_txns: list[dict[str, Any]],
+    after_txns: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[str]]:
+    income_delta = Decimal(str(after_summary["total_income"])) - Decimal(str(before_summary["total_income"]))
+    spending_delta = Decimal(str(after_summary["total_spending"])) - Decimal(str(before_summary["total_spending"]))
+    transfers_delta = Decimal(str(after_summary["internal_transfers"])) - Decimal(str(before_summary["internal_transfers"]))
+
+    before_bals = {t.get("id"): t.get("balance_after") for t in before_txns}
+    after_bals = {t.get("id"): t.get("balance_after") for t in after_txns}
+    balance_changed = any(
+        before_bals.get(tid) != bal for tid, bal in after_bals.items()
+    )
+
+    currency = "NPR"
+    if after_txns:
+        currency = after_txns[0].get("currency") or "NPR"
+    elif before_txns:
+        currency = before_txns[0].get("currency") or "NPR"
+
+    impacts: list[str] = []
+    if income_delta > 0:
+        impacts.append(f"Income increases by {currency} {income_delta:,.2f}")
+    elif income_delta < 0:
+        impacts.append(f"Income decreases by {currency} {abs(income_delta):,.2f}")
+
+    if spending_delta > 0:
+        impacts.append(f"Expenses increase by {currency} {spending_delta:,.2f}")
+    elif spending_delta < 0:
+        impacts.append(f"Expenses decrease by {currency} {abs(spending_delta):,.2f}")
+
+    if transfers_delta > 0:
+        impacts.append(f"Internal transfers increase by {currency} {transfers_delta:,.2f}")
+    elif transfers_delta < 0:
+        impacts.append(f"Internal transfers decrease by {currency} {abs(transfers_delta):,.2f}")
+
+    if deleted_count > 0:
+        impacts.append(
+            f"{deleted_count} duplicate transaction{'s' if deleted_count > 1 else ''} will be removed"
+        )
+
+    if not balance_changed:
+        impacts.append("No impact on account balance")
+    else:
+        impacts.append("Account ending balance will update to match the statement")
+
+    impact_dict = {
+        "currency": currency,
+        "income_delta": str(income_delta),
+        "spending_delta": str(spending_delta),
+        "transfers_delta": str(transfers_delta),
+        "duplicates_removed": deleted_count,
+        "balance_changed": balance_changed,
+    }
+    return impact_dict, impacts
+
+
 def preview_finding(db: Session, finding_id: uuid.UUID) -> dict[str, Any]:
-    """Compute a non-mutating before/after preview and financial summary delta."""
+    """Compute a non-mutating before/after preview and financial impact delta."""
     finding = db.query(AuditFinding).filter(AuditFinding.id == finding_id).first()
     if not finding:
         raise ValueError("Audit finding not found")
 
+    account_map = {acc.id: acc for acc in db.query(Account).all()}
     before_summary = _summary_dict(db)
     savepoint = db.begin_nested()
     try:
@@ -613,16 +802,104 @@ def preview_finding(db: Session, finding_id: uuid.UUID) -> dict[str, Any]:
         finding.updated_at = datetime.now(timezone.utc)
         db.commit()
 
+    before_txns = _enrich_serialized_txns(before_snap["transactions"], account_map)
+    after_txns = _enrich_serialized_txns(after_snap["transactions"], account_map)
+    deleted_ids = after_snap["deleted_transaction_ids"]
+    impact, human_impacts = _compute_human_impacts(
+        before_summary, after_summary, len(deleted_ids), before_txns, after_txns
+    )
+
     return {
         "finding_id": str(finding.id),
         "finding_type": finding.finding_type,
         "suggested_action": finding.suggested_action,
         "can_auto_apply": True,
-        "before_transactions": before_snap["transactions"],
-        "after_transactions": after_snap["transactions"],
-        "deleted_transaction_ids": after_snap["deleted_transaction_ids"],
+        "reversible": True,
+        "before_transactions": before_txns,
+        "after_transactions": after_txns,
+        "deleted_transaction_ids": deleted_ids,
+        "impact": impact,
+        "human_impacts": human_impacts,
         "before_summary": before_summary,
         "after_summary": after_summary,
+    }
+
+
+def bulk_preview_findings(db: Session, finding_ids: list[uuid.UUID]) -> dict[str, Any]:
+    """Preview multiple compatible audit findings together inside one rolled-back savepoint."""
+    if not finding_ids:
+        raise ValueError("No findings selected")
+
+    findings = db.query(AuditFinding).filter(AuditFinding.id.in_(finding_ids)).all()
+    if not findings:
+        raise ValueError("Selected findings not found")
+
+    account_map = {acc.id: acc for acc in db.query(Account).all()}
+    before_summary = _summary_dict(db)
+    all_before: list[dict[str, Any]] = []
+    all_after: list[dict[str, Any]] = []
+    all_deleted: list[str] = []
+    previewed_ids: list[str] = []
+    skipped: list[dict[str, str]] = []
+
+    savepoint = db.begin_nested()
+    try:
+        for finding in findings:
+            if finding.status not in ("OPEN", "PREVIEWED"):
+                skipped.append({"id": str(finding.id), "reason": f"Status is {finding.status}"})
+                continue
+            try:
+                b_snap, a_snap = _apply_patch_in_session(db, finding)
+                all_before.extend(b_snap["transactions"])
+                all_after.extend(a_snap["transactions"])
+                all_deleted.extend(a_snap["deleted_transaction_ids"])
+                previewed_ids.append(str(finding.id))
+            except ValueError as exc:
+                skipped.append({"id": str(finding.id), "reason": str(exc)})
+        after_summary = _summary_dict(db)
+        savepoint.rollback()
+    except Exception:
+        savepoint.rollback()
+        raise
+
+    before_txns = _enrich_serialized_txns(all_before, account_map)
+    after_txns = _enrich_serialized_txns(all_after, account_map)
+    impact, human_impacts = _compute_human_impacts(
+        before_summary, after_summary, len(all_deleted), before_txns, after_txns
+    )
+    return {
+        "finding_ids": previewed_ids,
+        "skipped": skipped,
+        "reversible": True,
+        "before_transactions": before_txns,
+        "after_transactions": after_txns,
+        "deleted_transaction_ids": all_deleted,
+        "impact": impact,
+        "human_impacts": human_impacts,
+    }
+
+
+def bulk_approve_findings(
+    db: Session,
+    finding_ids: list[uuid.UUID],
+    *,
+    applied_by: str = "local-development-user",
+) -> dict[str, Any]:
+    """Approve and apply multiple compatible findings, recording individual rollback revisions."""
+    if not finding_ids:
+        raise ValueError("No findings selected")
+    applied_revisions: list[AuditRevision] = []
+    skipped: list[dict[str, str]] = []
+    for fid in finding_ids:
+        try:
+            rev = approve_and_apply_finding(db, fid, applied_by=applied_by)
+            applied_revisions.append(rev)
+        except ValueError as exc:
+            skipped.append({"id": str(fid), "reason": str(exc)})
+    return {
+        "applied_count": len(applied_revisions),
+        "revision_ids": [str(r.id) for r in applied_revisions],
+        "skipped": skipped,
     }
 
 
