@@ -42,7 +42,7 @@ export const Layout: React.FC = () => {
           </NavLink>
           <NavLink to="/audit" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
             <ShieldCheck size={20} />
-            <span>AI Audit</span>
+            <span>Financial Health Check</span>
           </NavLink>
         </nav>
 

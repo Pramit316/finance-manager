@@ -293,7 +293,7 @@ export const Imports: React.FC = () => {
                         <AlertTriangle size={14} /> {imp.error_message}{' '}
                         {imp.status === 'NEEDS_REVIEW' && (
                           <Link to="/audit" style={{ marginLeft: '0.5rem', color: 'var(--accent-primary)', textDecoration: 'underline' }}>
-                            Open AI Audit
+                            Open Financial Health Check
                           </Link>
                         )}
                       </div>

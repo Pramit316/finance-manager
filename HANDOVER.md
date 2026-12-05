@@ -12,9 +12,9 @@
 - **Stage 3 & 4 — Audit Findings, Preview, Approval & Rollback**:
   - Added `AuditFinding` and `AuditRevision` models in `backend/app/models/audit.py` + Alembic migration `e9f1a3b5c7d9_add_ai_audit_tables.py` (head `e9f1a3b5c7d9`).
   - Added `backend/app/services/audit_service.py` detecting `ZERO_AMOUNT`, `CROSS_SOURCE_DUPLICATE`, `RUNNING_BALANCE_MISMATCH`, `TYPE_MISMATCH`, `UNCLASSIFIED_UNKNOWN`, and `INTERNAL_TRANSFER_CANDIDATE`, with non-mutating `preview_finding`, atomic `approve_and_apply_finding`, `dismiss_finding`, and `rollback_revision`.
-- **Stage 5 — AI Settings, Connection Status & AI Audit UI**:
-  - Added `backend/app/api/ai.py` (`/api/ai/status`, `/api/ai/test-connection`, `/api/ai/models`, `/api/ai/parse-assist`, `/api/ai/parse-assist-text`) and `backend/app/api/audit.py` (`/api/audit/scan`, `/api/audit/findings`, `/api/audit/findings/{id}/preview`, `/api/audit/findings/{id}/approve`, `/api/audit/findings/{id}/dismiss`, `/api/audit/revisions`, `/api/audit/revisions/{id}/rollback`).
-  - Added `frontend/src/pages/Audit.tsx` (`/audit` route in `frontend/src/main.tsx` and nav link in `frontend/src/components/Layout.tsx`) plus `Open AI Audit` link in `frontend/src/pages/Imports.tsx` for `NEEDS_REVIEW` imports.
+- **Stage 5 — AI Settings, Connection Status & Financial Health Check UX**:
+  - Added `backend/app/api/ai.py` (`/api/ai/status`, `/api/ai/test-connection`, `/api/ai/models`, `/api/ai/parse-assist`, `/api/ai/parse-assist-text`) and `backend/app/api/audit.py` (`/api/audit/scan`, `/api/audit/findings`, `/api/audit/findings/bulk-preview`, `/api/audit/findings/bulk-approve`, `/api/audit/findings/{id}/preview`, `/api/audit/findings/{id}/approve`, `/api/audit/findings/{id}/dismiss`, `/api/audit/revisions`, `/api/audit/revisions/{id}/rollback`).
+  - Redesigned `frontend/src/pages/Audit.tsx` into the consumer-friendly **Financial Health Check** page (renamed nav item in `frontend/src/components/Layout.tsx` and import warning link in `frontend/src/pages/Imports.tsx`) with summary cards (`Issues Requiring Attention`, `Issues Fixed`, `Ignored Issues`), expandable grouped issues (`ZERO_AMOUNT`, `CROSS_SOURCE_DUPLICATE`, `AMBIGUOUS_MATCH`, `INTERNAL_TRANSFER_CANDIDATE`, `TYPE_MISMATCH`, `UNCLASSIFIED_UNKNOWN`, `RUNNING_BALANCE_MISMATCH`), account/date/type/severity filters, plain-English 4-part explanations, duplicate-aware merge messaging, side-by-side ambiguous candidate comparisons, bulk selection + review + apply, clean Before/After comparison tables + human financial impact diffs (raw JSON tucked inside collapsed Developer Details), `View Original Transaction` modal, `Edit Manually` modal (`PATCH /api/transactions/{id}`), in-app confirmations for ignore/bulk-apply/undo, and a collapsed `AI & Connection Settings` panel.
 
 ## Partially Completed Functionality
 
@@ -34,15 +34,15 @@
 - `backend/app/services/statement_ai_parser.py`, `backend/app/services/audit_service.py`
 - `backend/app/api/ai.py`, `backend/app/api/audit.py`, `backend/app/main.py`
 - `backend/tests/test_ai_audit.py`
-- `frontend/src/pages/Audit.tsx`, `frontend/src/main.tsx`, `frontend/src/components/Layout.tsx`, `frontend/src/pages/Imports.tsx`
+- `frontend/src/pages/Audit.tsx`, `frontend/src/index.css`, `frontend/src/main.tsx`, `frontend/src/components/Layout.tsx`, `frontend/src/pages/Imports.tsx`
 - `AI_IMPLEMENTATION_PLAN.md`, `FINTRACK_IMPLEMENTATION_PLAN.md`, `docs/ARCHITECTURE.md`, `docs/DATA_MODEL.md`, `HANDOVER.md`
 
 ## Test Results
 
 - `backend/venv/Scripts/python.exe scripts/test_gemini_connection.py`: live synthetic check passed (`connection=ok`, `reply=PONG`, `model=gemini-4-hydrogen`, `tier=free_tier`).
-- `backend/venv/Scripts/python.exe -m pytest tests/test_ai_audit.py tests/test_gemini_service.py -v`: 19 passed.
+- `backend/venv/Scripts/python.exe -m pytest tests/test_ai_audit.py -v`: 7 passed.
 - `frontend` `npm run build` (`tsc -b && vite build`): succeeded.
-- Full backend `pytest tests -v`: **125 passed** in 65.94s.
+- Full backend `pytest tests -v`: **126 passed** in 68.90s.
 
 ## Exact Next Implementation Step
 
