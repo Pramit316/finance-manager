@@ -333,6 +333,56 @@ def scan_audit_findings(
                     explanation = f"Derived amount {inferred} from verified contiguous running balance progression."
                     confidence = 0.9
 
+        if suggested_action == "REPAIR_AMOUNT" and patch.get("new_amount"):
+            new_amt = Decimal(str(patch["new_amount"]))
+            cand_parsed = _to_parsed(txn)
+            cand_parsed.amount = new_amt
+            cand_parsed.debit_amount = (
+                Decimal(str(patch["debit_amount"])) if patch.get("debit_amount") is not None else None
+            )
+            cand_parsed.credit_amount = (
+                Decimal(str(patch["credit_amount"])) if patch.get("credit_amount") is not None else None
+            )
+            target_hash = compute_transaction_hash(cand_parsed, str(txn.account_id))
+            gm_uuid_str = patch.get("consolidate_gmail_id")
+            existing_dup = (
+                db.query(Transaction)
+                .filter(
+                    Transaction.account_id == txn.account_id,
+                    Transaction.transaction_hash == target_hash,
+                    Transaction.id != txn.id,
+                )
+                .first()
+            )
+            if existing_dup is not None:
+                key = ("ZERO_AMOUNT", txn.id, existing_dup.id)
+                active_keys.add(key)
+                _, created = _upsert_open_finding(
+                    db,
+                    account_id=txn.account_id,
+                    transaction_id=txn.id,
+                    related_transaction_id=existing_dup.id,
+                    finding_type="ZERO_AMOUNT",
+                    severity="HIGH",
+                    title=f"Zero-amount duplicate on {txn.transaction_date}",
+                    explanation=(
+                        f"A complete record for {existing_dup.amount} on {existing_dup.transaction_date} "
+                        "already exists on this account. Removing this incomplete Rs. 0.00 entry "
+                        "prevents double-counting."
+                    ),
+                    suggested_action="CONSOLIDATE_DUPLICATE",
+                    proposed_patch={
+                        "surviving_transaction_id": str(existing_dup.id),
+                        "remove_duplicate_id": str(txn.id),
+                        "match_reason": "zero_amount_target_hash_exists",
+                        **({"consolidate_gmail_id": gm_uuid_str} if gm_uuid_str else {}),
+                    },
+                    confidence=0.98,
+                )
+                if created:
+                    created_count += 1
+                continue
+
         key = ("ZERO_AMOUNT", txn.id, None)
         active_keys.add(key)
         _, created = _upsert_open_finding(
@@ -607,38 +657,84 @@ def _apply_patch_in_session(
             raise ValueError("Target transaction not found")
         before_txns.append(_serialize_transaction(txn))
         new_amt = Decimal(str(patch["new_amount"]))
-        txn.amount = new_amt
-        txn.debit_amount = Decimal(str(patch["debit_amount"])) if patch.get("debit_amount") is not None else None
-        txn.credit_amount = Decimal(str(patch["credit_amount"])) if patch.get("credit_amount") is not None else None
+        new_debit = Decimal(str(patch["debit_amount"])) if patch.get("debit_amount") is not None else None
+        new_credit = Decimal(str(patch["credit_amount"])) if patch.get("credit_amount") is not None else None
+
+        # Pre-compute target hash before mutating/flushing to avoid UniqueViolation on (account_id, transaction_hash)
+        candidate_parsed = _to_parsed(txn)
+        candidate_parsed.amount = new_amt
+        candidate_parsed.debit_amount = new_debit
+        candidate_parsed.credit_amount = new_credit
+        new_hash = compute_transaction_hash(candidate_parsed, str(txn.account_id))
 
         gmail_id = patch.get("consolidate_gmail_id")
-        if gmail_id:
-            gm = db.query(Transaction).filter(Transaction.id == uuid.UUID(gmail_id)).first()
-            if gm:
-                before_txns.append(_serialize_transaction(gm))
-                for msg in db.query(GmailMessage).filter(GmailMessage.transaction_id == gm.id).all():
-                    before_msgs.append(_serialize_gmail_msg(msg))
-                    msg.transaction_id = txn.id
-                    msg.status = "MATCHED_EXISTING_TRANSACTION"
-                _preserve_user_fields(txn, gm)
-                if txn.transaction_timestamp is None and gm.transaction_timestamp is not None:
-                    txn.transaction_timestamp = gm.transaction_timestamp
-                deleted_ids.append(str(gm.id))
-                db.delete(gm)
-                db.flush()
+        gm_uuid = uuid.UUID(gmail_id) if gmail_id else None
+        collision_q = db.query(Transaction).filter(
+            Transaction.account_id == txn.account_id,
+            Transaction.transaction_hash == new_hash,
+            Transaction.id != txn.id,
+        )
+        if gm_uuid is not None:
+            collision_q = collision_q.filter(Transaction.id != gm_uuid)
+        existing_collision = collision_q.first()
 
-        txn.transaction_hash = compute_transaction_hash(_to_parsed(txn), str(txn.account_id))
-        if txn.classification_source not in ("USER", "MATCHING"):
-            user_esewa = {
-                acc.account_number
-                for acc in db.query(Account)
-                .filter(Account.institution == "ESEWA", Account.account_number.isnot(None))
-                .all()
-            }
-            cls = classification.classify_transaction(txn, user_esewa_numbers=user_esewa)
-            classification._apply_classification(txn, cls)
-        db.flush()
-        after_txns.append(_serialize_transaction(txn))
+        if existing_collision is not None:
+            before_txns.append(_serialize_transaction(existing_collision))
+            if gm_uuid is not None:
+                gm = db.query(Transaction).filter(Transaction.id == gm_uuid).first()
+                if gm:
+                    before_txns.append(_serialize_transaction(gm))
+                    for msg in db.query(GmailMessage).filter(GmailMessage.transaction_id == gm.id).all():
+                        before_msgs.append(_serialize_gmail_msg(msg))
+                        msg.transaction_id = existing_collision.id
+                        msg.status = "MATCHED_EXISTING_TRANSACTION"
+                    _preserve_user_fields(existing_collision, gm)
+                    if existing_collision.transaction_timestamp is None and gm.transaction_timestamp is not None:
+                        existing_collision.transaction_timestamp = gm.transaction_timestamp
+                    deleted_ids.append(str(gm.id))
+                    db.delete(gm)
+
+            for msg in db.query(GmailMessage).filter(GmailMessage.transaction_id == txn.id).all():
+                before_msgs.append(_serialize_gmail_msg(msg))
+                msg.transaction_id = existing_collision.id
+                msg.status = "MATCHED_EXISTING_TRANSACTION"
+            _preserve_user_fields(existing_collision, txn)
+            deleted_ids.append(str(txn.id))
+            db.delete(txn)
+            db.flush()
+            after_txns.append(_serialize_transaction(existing_collision))
+        else:
+            txn.amount = new_amt
+            txn.debit_amount = new_debit
+            txn.credit_amount = new_credit
+
+            if gm_uuid is not None:
+                gm = db.query(Transaction).filter(Transaction.id == gm_uuid).first()
+                if gm:
+                    before_txns.append(_serialize_transaction(gm))
+                    for msg in db.query(GmailMessage).filter(GmailMessage.transaction_id == gm.id).all():
+                        before_msgs.append(_serialize_gmail_msg(msg))
+                        msg.transaction_id = txn.id
+                        msg.status = "MATCHED_EXISTING_TRANSACTION"
+                    _preserve_user_fields(txn, gm)
+                    if txn.transaction_timestamp is None and gm.transaction_timestamp is not None:
+                        txn.transaction_timestamp = gm.transaction_timestamp
+                    deleted_ids.append(str(gm.id))
+                    db.delete(gm)
+                    db.flush()
+
+            txn.transaction_hash = new_hash
+            if txn.classification_source not in ("USER", "MATCHING"):
+                user_esewa = {
+                    acc.account_number
+                    for acc in db.query(Account)
+                    .filter(Account.institution == "ESEWA", Account.account_number.isnot(None))
+                    .all()
+                }
+                cls = classification.classify_transaction(txn, user_esewa_numbers=user_esewa)
+                classification._apply_classification(txn, cls)
+            db.flush()
+            after_txns.append(_serialize_transaction(txn))
 
     elif action == "CONSOLIDATE_DUPLICATE":
         surviving = db.query(Transaction).filter(Transaction.id == uuid.UUID(patch["surviving_transaction_id"])).first()

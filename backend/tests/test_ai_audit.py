@@ -431,3 +431,143 @@ def test_audit_ambiguous_match_date_filters_and_bulk_apply():
     finally:
         db.close()
         app.dependency_overrides.clear()
+
+
+def test_repair_amount_hash_collision_consolidates_without_unique_violation():
+    """Verify legacy REPAIR_AMOUNT findings never fail with uq_account_transaction_hash."""
+    from app.models.audit import AuditFinding
+    from app.parsers.base import ParsedTransaction
+    from app.services.deduplication import compute_transaction_hash
+
+    SessionLocal = _setup_client()
+    db = SessionLocal()
+    try:
+        nabil = Account(
+            name="Nabil Main",
+            institution="NABIL",
+            account_type=AccountType.BANK,
+            account_number="341009",
+            currency="NPR",
+        )
+        db.add(nabil)
+        db.commit()
+
+        imp_broken = StatementImport(
+            account_id=nabil.id,
+            source=StatementSource.NABIL,
+            filename="broken.pdf",
+            file_hash="h_col_1",
+            status=ImportStatus.NEEDS_REVIEW,
+        )
+        imp_valid = StatementImport(
+            account_id=nabil.id,
+            source=StatementSource.NABIL,
+            filename="valid.pdf",
+            file_hash="h_col_2",
+            status=ImportStatus.IMPORTED,
+        )
+        db.add_all([imp_broken, imp_valid])
+        db.commit()
+
+        existing_hash = compute_transaction_hash(
+            ParsedTransaction(
+                source="NABIL",
+                transaction_date=date(2026, 9, 20),
+                transaction_timestamp=None,
+                description_raw="QR/MART PAYMENT",
+                debit_amount=Decimal("1413.00"),
+                credit_amount=None,
+                amount=Decimal("-1413.00"),
+                balance_after=Decimal("8587.00"),
+                source_reference=None,
+                source_row_number=1,
+                currency="NPR",
+            ),
+            str(nabil.id),
+        )
+        valid_existing = Transaction(
+            account_id=nabil.id,
+            statement_import_id=imp_valid.id,
+            source=StatementSource.NABIL,
+            transaction_date=date(2026, 9, 20),
+            description_raw="QR/MART PAYMENT",
+            amount=Decimal("-1413.00"),
+            debit_amount=Decimal("1413.00"),
+            currency="NPR",
+            balance_after=Decimal("8587.00"),
+            source_row_number=1,
+            transaction_hash=existing_hash,
+            transaction_kind=TransactionKind.EXPENSE,
+            category="Food & Dining",
+            classification_source="USER",
+        )
+        broken_zero = Transaction(
+            account_id=nabil.id,
+            statement_import_id=imp_broken.id,
+            source=StatementSource.NABIL,
+            transaction_date=date(2026, 9, 20),
+            description_raw="QR/MART PAYMENT",
+            amount=Decimal("0.00"),
+            currency="NPR",
+            balance_after=Decimal("8587.00"),
+            source_row_number=1,
+            transaction_hash="broken-zero-hash",
+            transaction_kind=TransactionKind.UNKNOWN,
+        )
+        db.add_all([valid_existing, broken_zero])
+        db.commit()
+
+        # Simulate an already-stored REPAIR_AMOUNT finding that targets the colliding amount
+        legacy_finding = AuditFinding(
+            account_id=nabil.id,
+            transaction_id=broken_zero.id,
+            finding_type="ZERO_AMOUNT",
+            severity="HIGH",
+            status="OPEN",
+            title="Zero-amount transaction on 2026-09-20",
+            explanation="Zero amount from earlier broken parse.",
+            suggested_action="REPAIR_AMOUNT",
+            proposed_patch={
+                "new_amount": "-1413.00",
+                "debit_amount": "1413.00",
+                "credit_amount": None,
+            },
+            confidence=0.95,
+            detector_source="DETERMINISTIC",
+        )
+        db.add(legacy_finding)
+        db.commit()
+
+        with (
+            patch.object(settings, "SUPABASE_URL", ""),
+            patch.object(settings, "SUPABASE_JWKS_URL", ""),
+            patch.object(settings, "SUPABASE_JWT_SECRET", ""),
+        ):
+            with TestClient(app) as client:
+                # 1. Preview succeeds without UniqueViolation and shows broken row removed
+                prev_res = client.post(f"/api/audit/findings/{legacy_finding.id}/preview")
+                assert prev_res.status_code == 200
+                prev_body = prev_res.json()
+                assert str(broken_zero.id) in prev_body["deleted_transaction_ids"]
+                assert any("duplicate" in line.lower() for line in prev_body["human_impacts"])
+
+                # 2. Previewed finding remains visible under ?status=OPEN
+                open_list = client.get("/api/audit/findings?status=OPEN").json()["findings"]
+                assert any(f["id"] == str(legacy_finding.id) for f in open_list)
+
+                # 3. Approve succeeds and keeps the existing complete record intact
+                app_res = client.post(f"/api/audit/findings/{legacy_finding.id}/approve")
+                assert app_res.status_code == 200
+                rev_id = app_res.json()["id"]
+                assert db.query(Transaction).count() == 1
+                surviving = db.query(Transaction).one()
+                assert surviving.id == valid_existing.id
+                assert surviving.category == "Food & Dining"
+
+                # 4. Rollback restores both rows cleanly
+                rb_res = client.post(f"/api/audit/revisions/{rev_id}/rollback")
+                assert rb_res.status_code == 200
+                assert db.query(Transaction).count() == 2
+    finally:
+        db.close()
+        app.dependency_overrides.clear()

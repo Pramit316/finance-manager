@@ -40,7 +40,7 @@
 ## Test Results
 
 - `backend/venv/Scripts/python.exe scripts/test_gemini_connection.py`: live synthetic check passed (`connection=ok`, `reply=PONG`, `model=gemini-4-hydrogen`, `tier=free_tier`).
-- `backend/venv/Scripts/python.exe -m pytest tests/test_ai_audit.py -v`: 7 passed.
+- `backend/venv/Scripts/python.exe -m pytest tests/test_ai_audit.py -v`: 8 passed.
 - `frontend` `npm run build` (`tsc -b && vite build`): succeeded.
 - Full backend `pytest tests -v`: **126 passed** in 68.90s.
 

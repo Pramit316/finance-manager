@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ShieldCheck,
   Sparkles,
@@ -491,7 +492,8 @@ export function Audit() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const statusParam = activeTab === 'HISTORY' ? 'OPEN' : activeTab;
+      const statusParam =
+        activeTab === 'HISTORY' || activeTab === 'OPEN' ? 'OPEN,PREVIEWED' : activeTab;
       const params = new URLSearchParams();
       params.set('status', statusParam);
       if (accountFilter) params.set('account_id', accountFilter);
@@ -1566,366 +1568,397 @@ export function Audit() {
       </div>
 
       {/* Correction Preview Modal */}
-      {preview && (
-        <div className="modal-backdrop" onClick={() => !busyAction && setPreview(null)}>
-          <div className="modal audit-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div>
-                <h2 style={{ margin: 0, fontSize: '1.15rem' }}>
-                  {preview.title || 'Review Proposed Correction'}
-                </h2>
-                <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
-                  {preview.reversible
-                    ? 'You can undo this correction anytime from Change History.'
-                    : 'Manual review required before making changes.'}
+      {preview &&
+        createPortal(
+          <div className="modal-backdrop" onClick={() => !busyAction && setPreview(null)}>
+            <div className="modal audit-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <div>
+                  <h2 style={{ margin: 0, fontSize: '1.15rem' }}>
+                    {preview.title || 'Review Proposed Correction'}
+                  </h2>
+                  <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
+                    {preview.reversible
+                      ? 'You can undo this correction anytime from Change History.'
+                      : 'Manual review required before making changes.'}
+                  </div>
                 </div>
-              </div>
-              <button className="icon-btn" onClick={() => setPreview(null)} aria-label="Close preview">
-                <X size={18} />
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '0.75rem' }}>
-              {/* Financial Impact Differences */}
-              <div>
-                <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.4rem' }}>
-                  Financial Impact
-                </div>
-                <div className="impact-list">
-                  {preview.human_impacts.map((line, i) => (
-                    <div key={i} style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                      <CheckCircle2 size={15} style={{ color: '#34d399', flexShrink: 0 }} />
-                      <span>{line}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {preview.skipped && preview.skipped.length > 0 && (
-                <div className="result-banner error" style={{ margin: 0 }}>
-                  <AlertTriangle size={16} />
-                  <span>
-                    {preview.skipped.length} selected item(s) could not be safely auto-applied and will remain open for manual review.
-                  </span>
-                </div>
-              )}
-
-              {/* Before / After Comparison Table */}
-              <div>
-                <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.4rem' }}>
-                  Before & After Comparison
-                </div>
-                <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: '8px' }}>
-                  <table className="txn-table">
-                    <thead>
-                      <tr>
-                        <th>Description</th>
-                        <th>Amount</th>
-                        <th>Type</th>
-                        <th>Category</th>
-                        <th>Account</th>
-                        <th>Import Source</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {previewRows.map(({ id, before, after, deleted }) => {
-                        const row = before || after;
-                        if (!row) return null;
-                        const amtChanged = !deleted && before && after && before.amount !== after.amount;
-                        const kindChanged =
-                          !deleted && before && after && before.transaction_kind !== after.transaction_kind;
-                        const catChanged =
-                          !deleted && before && after && (before.category || '') !== (after.category || '');
-
-                        return (
-                          <tr key={id} style={deleted ? { opacity: 0.72 } : undefined}>
-                            <td>
-                              <div>{row.description}</div>
-                              {deleted && (
-                                <span
-                                  className="source-badge"
-                                  style={{
-                                    marginTop: '0.25rem',
-                                    background: 'rgba(239, 68, 68, 0.14)',
-                                    color: '#f87171',
-                                    borderColor: 'rgba(239, 68, 68, 0.35)',
-                                  }}
-                                >
-                                  Removed Duplicate
-                                </span>
-                              )}
-                            </td>
-                            <td>
-                              {deleted ? (
-                                <span style={{ textDecoration: 'line-through', color: '#f87171' }}>
-                                  {formatMoney(row.amount, row.currency)}
-                                </span>
-                              ) : amtChanged && before && after ? (
-                                <span className="diff-cell-changed" style={{ padding: '0.15rem 0.4rem' }}>
-                                  {formatMoney(before.amount, before.currency)} →{' '}
-                                  {formatMoney(after.amount, after.currency)}
-                                </span>
-                              ) : (
-                                formatMoney(row.amount, row.currency)
-                              )}
-                            </td>
-                            <td>
-                              {kindChanged && before && after ? (
-                                <span className="diff-cell-changed" style={{ padding: '0.15rem 0.4rem' }}>
-                                  {humanKind(before.transaction_kind)} → {humanKind(after.transaction_kind)}
-                                </span>
-                              ) : (
-                                humanKind(row.transaction_kind)
-                              )}
-                            </td>
-                            <td>
-                              {catChanged && before && after ? (
-                                <span className="diff-cell-changed" style={{ padding: '0.15rem 0.4rem' }}>
-                                  {before.category || 'None'} → {after.category || 'None'}
-                                </span>
-                              ) : (
-                                row.category || 'Uncategorised'
-                              )}
-                            </td>
-                            <td>{row.account_name || '—'}</td>
-                            <td>{row.source_label}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {/* Collapsed Developer Details */}
-              <details style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                <summary style={{ cursor: 'pointer' }}>Developer Details (Technical JSON)</summary>
-                <pre style={{ marginTop: '0.5rem', overflowX: 'auto', background: 'var(--bg-primary)', padding: '0.7rem', borderRadius: '6px', maxHeight: '220px' }}>
-                  {JSON.stringify(preview, null, 2)}
-                </pre>
-              </details>
-            </div>
-
-            <div className="modal-actions" style={{ marginTop: '1.15rem' }}>
-              <button className="btn btn-ghost" onClick={() => setPreview(null)} disabled={busyAction}>
-                Cancel
-              </button>
-              {(preview.mode === 'bulk' || preview.can_auto_apply) && (
-                <button
-                  className="btn-success"
-                  onClick={handleConfirmApplyPreview}
-                  disabled={busyAction}
-                >
-                  <CheckCircle2 size={15} />
-                  {busyAction
-                    ? 'Applying...'
-                    : preview.mode === 'bulk'
-                      ? `Apply ${preview.finding_ids?.length || 0} Corrections`
-                      : 'Confirm & Apply Correction'}
+                <button className="icon-btn" onClick={() => setPreview(null)} aria-label="Close preview">
+                  <X size={18} />
                 </button>
-              )}
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '0.75rem' }}>
+                {/* Financial Impact Differences */}
+                <div>
+                  <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.4rem' }}>
+                    Financial Impact
+                  </div>
+                  <div className="impact-list">
+                    {preview.human_impacts.map((line, i) => (
+                      <div key={i} style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                        <CheckCircle2 size={15} style={{ color: '#34d399', flexShrink: 0 }} />
+                        <span>{line}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {preview.skipped && preview.skipped.length > 0 && (
+                  <div className="result-banner error" style={{ margin: 0 }}>
+                    <AlertTriangle size={16} />
+                    <span>
+                      {preview.skipped.length} selected item(s) could not be safely auto-applied and will remain open for manual review.
+                    </span>
+                  </div>
+                )}
+
+                {/* Before / After Comparison Table */}
+                <div>
+                  <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.4rem' }}>
+                    Before & After Comparison
+                  </div>
+                  <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: '8px' }}>
+                    <table className="txn-table">
+                      <thead>
+                        <tr>
+                          <th>Description</th>
+                          <th>Amount</th>
+                          <th>Type</th>
+                          <th>Category</th>
+                          <th>Account</th>
+                          <th>Import Source</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {previewRows.map(({ id, before, after, deleted }) => {
+                          const row = before || after;
+                          if (!row) return null;
+                          const amtChanged = !deleted && before && after && before.amount !== after.amount;
+                          const kindChanged =
+                            !deleted && before && after && before.transaction_kind !== after.transaction_kind;
+                          const catChanged =
+                            !deleted && before && after && (before.category || '') !== (after.category || '');
+
+                          return (
+                            <tr key={id} style={deleted ? { opacity: 0.72 } : undefined}>
+                              <td>
+                                <div>{row.description}</div>
+                                {deleted && (
+                                  <span
+                                    className="source-badge"
+                                    style={{
+                                      marginTop: '0.25rem',
+                                      background: 'rgba(239, 68, 68, 0.14)',
+                                      color: '#f87171',
+                                      borderColor: 'rgba(239, 68, 68, 0.35)',
+                                    }}
+                                  >
+                                    Removed Duplicate
+                                  </span>
+                                )}
+                              </td>
+                              <td>
+                                {deleted ? (
+                                  <span style={{ textDecoration: 'line-through', color: '#f87171' }}>
+                                    {formatMoney(row.amount, row.currency)}
+                                  </span>
+                                ) : amtChanged && before && after ? (
+                                  <span className="diff-cell-changed" style={{ padding: '0.15rem 0.4rem' }}>
+                                    {formatMoney(before.amount, before.currency)} →{' '}
+                                    {formatMoney(after.amount, after.currency)}
+                                  </span>
+                                ) : (
+                                  formatMoney(row.amount, row.currency)
+                                )}
+                              </td>
+                              <td>
+                                {kindChanged && before && after ? (
+                                  <span className="diff-cell-changed" style={{ padding: '0.15rem 0.4rem' }}>
+                                    {humanKind(before.transaction_kind)} → {humanKind(after.transaction_kind)}
+                                  </span>
+                                ) : (
+                                  humanKind(row.transaction_kind)
+                                )}
+                              </td>
+                              <td>
+                                {catChanged && before && after ? (
+                                  <span className="diff-cell-changed" style={{ padding: '0.15rem 0.4rem' }}>
+                                    {before.category || 'None'} → {after.category || 'None'}
+                                  </span>
+                                ) : (
+                                  row.category || 'Uncategorised'
+                                )}
+                              </td>
+                              <td>{row.account_name || '—'}</td>
+                              <td>{row.source_label}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Collapsed Developer Details */}
+                <details style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                  <summary style={{ cursor: 'pointer' }}>Developer Details (Technical JSON)</summary>
+                  <pre style={{ marginTop: '0.5rem', overflowX: 'auto', background: 'var(--bg-primary)', padding: '0.7rem', borderRadius: '6px', maxHeight: '220px' }}>
+                    {JSON.stringify(preview, null, 2)}
+                  </pre>
+                </details>
+              </div>
+
+              <div className="modal-actions" style={{ marginTop: '1.15rem' }}>
+                <button className="btn btn-ghost" onClick={() => setPreview(null)} disabled={busyAction}>
+                  Cancel
+                </button>
+                {(preview.mode === 'bulk' || preview.can_auto_apply) && (
+                  <button
+                    className="btn-success"
+                    onClick={handleConfirmApplyPreview}
+                    disabled={busyAction}
+                  >
+                    <CheckCircle2 size={15} />
+                    {busyAction
+                      ? 'Applying...'
+                      : preview.mode === 'bulk'
+                        ? `Apply ${preview.finding_ids?.length || 0} Corrections`
+                        : 'Confirm & Apply Correction'}
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* View Original Transaction Modal */}
-      {originalModalTxn && (
-        <div className="modal-backdrop" onClick={() => setOriginalModalTxn(null)}>
-          <div className="modal audit-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2 style={{ margin: 0, fontSize: '1.1rem' }}>Original Transaction Details</h2>
-              <button className="icon-btn" onClick={() => setOriginalModalTxn(null)}>
-                <X size={18} />
-              </button>
-            </div>
+      {originalModalTxn &&
+        createPortal(
+          <div className="modal-backdrop" onClick={() => setOriginalModalTxn(null)}>
+            <div className="modal audit-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <h2 style={{ margin: 0, fontSize: '1.1rem' }}>Original Transaction Details</h2>
+                <button className="icon-btn" onClick={() => setOriginalModalTxn(null)}>
+                  <X size={18} />
+                </button>
+              </div>
 
-            <div className="import-detail-grid" style={{ marginTop: '0.75rem' }}>
-              <div>
-                <div className="import-detail-label">Description</div>
-                <div>{originalModalTxn.txn.description}</div>
-              </div>
-              <div>
-                <div className="import-detail-label">Date</div>
-                <div>{formatDate(originalModalTxn.txn.date)}</div>
-              </div>
-              <div>
-                <div className="import-detail-label">Bank Account</div>
-                <div>{originalModalTxn.txn.account_name || 'Unknown'}</div>
-              </div>
-              <div>
-                <div className="import-detail-label">Import Source</div>
-                <div>{originalModalTxn.txn.source_label}</div>
-              </div>
-              <div>
-                <div className="import-detail-label">Recorded Amount</div>
-                <div>{formatMoney(originalModalTxn.txn.amount, originalModalTxn.txn.currency)}</div>
-              </div>
-              <div>
-                <div className="import-detail-label">Debit / Credit</div>
+              <div className="import-detail-grid" style={{ marginTop: '0.75rem' }}>
                 <div>
-                  Debit: {formatMoney(originalModalTxn.txn.debit_amount, originalModalTxn.txn.currency)} · Credit:{' '}
-                  {formatMoney(originalModalTxn.txn.credit_amount, originalModalTxn.txn.currency)}
+                  <div className="import-detail-label">Description</div>
+                  <div>{originalModalTxn.txn.description}</div>
+                </div>
+                <div>
+                  <div className="import-detail-label">Date</div>
+                  <div>{formatDate(originalModalTxn.txn.date)}</div>
+                </div>
+                <div>
+                  <div className="import-detail-label">Bank Account</div>
+                  <div>{originalModalTxn.txn.account_name || 'Unknown'}</div>
+                </div>
+                <div>
+                  <div className="import-detail-label">Import Source</div>
+                  <div>{originalModalTxn.txn.source_label}</div>
+                </div>
+                <div>
+                  <div className="import-detail-label">Recorded Amount</div>
+                  <div>{formatMoney(originalModalTxn.txn.amount, originalModalTxn.txn.currency)}</div>
+                </div>
+                <div>
+                  <div className="import-detail-label">Debit / Credit</div>
+                  <div>
+                    Debit: {formatMoney(originalModalTxn.txn.debit_amount, originalModalTxn.txn.currency)} · Credit:{' '}
+                    {formatMoney(originalModalTxn.txn.credit_amount, originalModalTxn.txn.currency)}
+                  </div>
+                </div>
+                <div>
+                  <div className="import-detail-label">Running Balance</div>
+                  <div>{formatMoney(originalModalTxn.txn.balance_after, originalModalTxn.txn.currency)}</div>
+                </div>
+                <div>
+                  <div className="import-detail-label">Current Classification</div>
+                  <div>
+                    {humanKind(originalModalTxn.txn.transaction_kind)}
+                    {originalModalTxn.txn.category ? ` · ${originalModalTxn.txn.category}` : ''}
+                  </div>
                 </div>
               </div>
-              <div>
-                <div className="import-detail-label">Running Balance</div>
-                <div>{formatMoney(originalModalTxn.txn.balance_after, originalModalTxn.txn.currency)}</div>
-              </div>
-              <div>
-                <div className="import-detail-label">Current Classification</div>
-                <div>
-                  {humanKind(originalModalTxn.txn.transaction_kind)}
-                  {originalModalTxn.txn.category ? ` · ${originalModalTxn.txn.category}` : ''}
-                </div>
+
+              <details style={{ marginTop: '1rem', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                <summary style={{ cursor: 'pointer' }}>Developer Details (Technical JSON)</summary>
+                <pre style={{ marginTop: '0.5rem', overflowX: 'auto', background: 'var(--bg-primary)', padding: '0.7rem', borderRadius: '6px' }}>
+                  {JSON.stringify(originalModalTxn, null, 2)}
+                </pre>
+              </details>
+
+              <div className="modal-actions" style={{ marginTop: '1rem' }}>
+                <button className="btn btn-ghost" onClick={() => setOriginalModalTxn(null)}>
+                  Close
+                </button>
               </div>
             </div>
-
-            <details style={{ marginTop: '1rem', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-              <summary style={{ cursor: 'pointer' }}>Developer Details (Technical JSON)</summary>
-              <pre style={{ marginTop: '0.5rem', overflowX: 'auto', background: 'var(--bg-primary)', padding: '0.7rem', borderRadius: '6px' }}>
-                {JSON.stringify(originalModalTxn, null, 2)}
-              </pre>
-            </details>
-
-            <div className="modal-actions" style={{ marginTop: '1rem' }}>
-              <button className="btn btn-ghost" onClick={() => setOriginalModalTxn(null)}>
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* Manual Edit Modal */}
-      {editModalFinding && editModalFinding.transaction && (
-        <div className="modal-backdrop" onClick={() => !busyAction && setEditModalFinding(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2 style={{ margin: 0, fontSize: '1.1rem' }}>Edit Transaction Manually</h2>
-              <button className="icon-btn" onClick={() => setEditModalFinding(null)}>
-                <X size={18} />
-              </button>
+      {editModalFinding &&
+        editModalFinding.transaction &&
+        createPortal(
+          <div className="modal-backdrop" onClick={() => !busyAction && setEditModalFinding(null)}>
+            <div className="modal" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <h2 style={{ margin: 0, fontSize: '1.1rem' }}>Edit Transaction Manually</h2>
+                <button className="icon-btn" onClick={() => setEditModalFinding(null)}>
+                  <X size={18} />
+                </button>
+              </div>
+
+              <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', marginTop: '0.35rem' }}>
+                {editModalFinding.transaction.description} ({formatMoney(
+                  editModalFinding.transaction.amount,
+                  editModalFinding.transaction.currency,
+                )})
+              </p>
+
+              <form onSubmit={handleSaveManualEdit} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem', marginTop: '0.75rem' }}>
+                <div className="form-group">
+                  <label className="form-label">Transaction Type</label>
+                  <select
+                    className="form-input"
+                    value={editKind}
+                    onChange={(e) => setEditKind(e.target.value)}
+                  >
+                    {Object.entries(KIND_LABELS).map(([k, label]) => (
+                      <option key={k} value={k}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label className="form-label">Category</label>
+                  <select
+                    className="form-input"
+                    value={editCategory}
+                    onChange={(e) => setEditCategory(e.target.value)}
+                  >
+                    <option value="">Uncategorised</option>
+                    {categories.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label className="form-label">Merchant / Payee (Optional)</label>
+                  <input
+                    type="text"
+                    className="form-input"
+                    value={editMerchant}
+                    onChange={(e) => setEditMerchant(e.target.value)}
+                    placeholder="e.g., Bhatbhateni, WorldLink, Nabil Transfer"
+                  />
+                </div>
+
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setEditModalFinding(null)}
+                    disabled={busyAction}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="btn-success" disabled={busyAction}>
+                    <CheckCircle2 size={15} />
+                    {busyAction ? 'Saving...' : 'Save Changes'}
+                  </button>
+                </div>
+              </form>
             </div>
+          </div>,
+          document.body,
+        )}
 
-            <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', marginTop: '0.35rem' }}>
-              {editModalFinding.transaction.description} ({formatMoney(
-                editModalFinding.transaction.amount,
-                editModalFinding.transaction.currency,
-              )})
-            </p>
-
-            <form onSubmit={handleSaveManualEdit} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem', marginTop: '0.75rem' }}>
-              <div className="form-group">
-                <label className="form-label">Transaction Type</label>
-                <select
-                  className="form-input"
-                  value={editKind}
-                  onChange={(e) => setEditKind(e.target.value)}
-                >
-                  {Object.entries(KIND_LABELS).map(([k, label]) => (
-                    <option key={k} value={k}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
+      {/* Confirmation Modal */}
+      {confirmDialog &&
+        createPortal(
+          <div className="modal-backdrop" onClick={() => !busyAction && setConfirmDialog(null)}>
+            <div className="modal" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <h2 style={{ margin: 0, fontSize: '1.1rem' }}>{confirmDialog.title}</h2>
+                <button className="icon-btn" onClick={() => setConfirmDialog(null)} disabled={busyAction}>
+                  <X size={18} />
+                </button>
               </div>
-
-              <div className="form-group">
-                <label className="form-label">Category</label>
-                <select
-                  className="form-input"
-                  value={editCategory}
-                  onChange={(e) => setEditCategory(e.target.value)}
-                >
-                  <option value="">Uncategorised</option>
-                  {categories.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="form-group">
-                <label className="form-label">Merchant / Payee (Optional)</label>
-                <input
-                  type="text"
-                  className="form-input"
-                  value={editMerchant}
-                  onChange={(e) => setEditMerchant(e.target.value)}
-                  placeholder="e.g., Bhatbhateni, WorldLink, Nabil Transfer"
-                />
-              </div>
-
-              <div className="modal-actions">
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', lineHeight: 1.5, marginTop: '0.5rem' }}>
+                {confirmDialog.message}
+              </p>
+              <div className="modal-actions" style={{ marginTop: '1.1rem' }}>
                 <button
-                  type="button"
                   className="btn btn-ghost"
-                  onClick={() => setEditModalFinding(null)}
+                  onClick={() => setConfirmDialog(null)}
                   disabled={busyAction}
                 >
                   Cancel
                 </button>
-                <button type="submit" className="btn-success" disabled={busyAction}>
-                  <CheckCircle2 size={15} />
-                  {busyAction ? 'Saving...' : 'Save Changes'}
+                <button
+                  className={
+                    confirmDialog.tone === 'success'
+                      ? 'btn-success'
+                      : confirmDialog.tone === 'warning'
+                        ? 'btn-warning'
+                        : 'btn-danger-ghost'
+                  }
+                  disabled={busyAction}
+                  onClick={async () => {
+                    setBusyAction(true);
+                    try {
+                      await confirmDialog.onConfirm();
+                      setConfirmDialog(null);
+                    } catch (e: any) {
+                      setBanner({ type: 'error', text: e?.message || 'Action failed.' });
+                      setConfirmDialog(null);
+                    } finally {
+                      setBusyAction(false);
+                    }
+                  }}
+                >
+                  {busyAction ? 'Processing...' : confirmDialog.confirmLabel}
                 </button>
               </div>
-            </form>
-          </div>
-        </div>
-      )}
+            </div>
+          </div>,
+          document.body,
+        )}
 
-      {/* Confirmation Modal */}
-      {confirmDialog && (
-        <div className="modal-backdrop" onClick={() => !busyAction && setConfirmDialog(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2 style={{ margin: 0, fontSize: '1.1rem' }}>{confirmDialog.title}</h2>
-              <button className="icon-btn" onClick={() => setConfirmDialog(null)} disabled={busyAction}>
-                <X size={18} />
-              </button>
+      {/* Viewport-fixed toast so errors/feedback are always visible while scrolled */}
+      {banner &&
+        createPortal(
+          <div
+            className={`result-banner ${banner.type === 'success' ? 'success' : 'error'} audit-toast`}
+            style={{ justifyContent: 'space-between' }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+              {banner.type === 'success' ? <CheckCircle2 size={18} /> : <AlertTriangle size={18} />}
+              <span>{banner.text}</span>
             </div>
-            <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', lineHeight: 1.5, marginTop: '0.5rem' }}>
-              {confirmDialog.message}
-            </p>
-            <div className="modal-actions" style={{ marginTop: '1.1rem' }}>
-              <button
-                className="btn btn-ghost"
-                onClick={() => setConfirmDialog(null)}
-                disabled={busyAction}
-              >
-                Cancel
-              </button>
-              <button
-                className={
-                  confirmDialog.tone === 'success'
-                    ? 'btn-success'
-                    : confirmDialog.tone === 'warning'
-                      ? 'btn-warning'
-                      : 'btn-danger-ghost'
-                }
-                disabled={busyAction}
-                onClick={async () => {
-                  setBusyAction(true);
-                  try {
-                    await confirmDialog.onConfirm();
-                    setConfirmDialog(null);
-                  } catch (e: any) {
-                    setBanner({ type: 'error', text: e?.message || 'Action failed.' });
-                    setConfirmDialog(null);
-                  } finally {
-                    setBusyAction(false);
-                  }
-                }}
-              >
-                {busyAction ? 'Processing...' : confirmDialog.confirmLabel}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+            <button
+              className="icon-btn"
+              onClick={() => setBanner(null)}
+              aria-label="Dismiss toast"
+            >
+              <X size={15} />
+            </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

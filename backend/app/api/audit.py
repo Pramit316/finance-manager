@@ -120,6 +120,8 @@ def list_findings(
     q = db.query(AuditFinding)
     if status:
         statuses = [s.strip() for s in status.split(",") if s.strip()]
+        if "OPEN" in statuses and "PREVIEWED" not in statuses:
+            statuses.append("PREVIEWED")
         q = q.filter(AuditFinding.status.in_(statuses))
     if finding_type:
         q = q.filter(AuditFinding.finding_type == finding_type)
