@@ -20,8 +20,7 @@ No Gemini, OpenAI, or Ollama integration existed before Stage 1. Git history at 
 
 ## AI work
 
-* Stage 1: implemented, with offline tests passing (13 passed on recheck). Live Gemini verification is still blocked: `GEMINI_API_KEY` is not present in `backend/.env`.
-* Stages 2–6: pending review of Stage 1. See `AI_IMPLEMENTATION_PLAN.md`.
+* Stages 1–6: implemented (`gemini_service.py`, `statement_ai_parser.py`, `audit.py` models/migration, `audit_service.py`, `/api/ai/*`, `/api/audit/*`, and `frontend/src/pages/Audit.tsx`). Live Gemini synthetic check (`gemini-4-hydrogen`, `PONG`) and offline regression tests pass. See `AI_IMPLEMENTATION_PLAN.md` and `HANDOVER.md`.
 
 ## Constraints
 

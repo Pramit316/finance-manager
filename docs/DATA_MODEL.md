@@ -12,6 +12,13 @@ double-counting.
 `reconciled_rows`, `updated_rows`, `duplicate_rows`, `invalid_rows`, and
 `ambiguous_rows`.
 
+`audit_findings` stores detected transaction/reconciliation issues (`ZERO_AMOUNT`,
+`CROSS_SOURCE_DUPLICATE`, `RUNNING_BALANCE_MISMATCH`, `TYPE_MISMATCH`,
+`UNCLASSIFIED_UNKNOWN`, `INTERNAL_TRANSFER_CANDIDATE`), proposed patches, and
+review status (`OPEN`, `PREVIEWED`, `APPLIED`, `DISMISSED`). `audit_revisions`
+records full `before_snapshot` and `after_snapshot` JSONB payloads for
+approved corrections and supports rollback.
+
 `monthly_budgets` stores one plan per `year` and `month`, including expected
 income and an optional planned saving target. `budget_allocations` stores the
 planned amount per category and labels each allocation as `CONSUMPTION` or

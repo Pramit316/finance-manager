@@ -1,6 +1,6 @@
 # AI Implementation Plan
 
-Stage 1 is implemented and is waiting for a live API-key check. Stages 2–6 have not started.
+Stages 1–6 are implemented and verified offline, with Stage 1 live synthetic verification also passing against `gemini-4-hydrogen`.
 
 ## Decisions
 
@@ -11,37 +11,13 @@ Stage 1 is implemented and is waiting for a live API-key check. Stages 2–6 hav
 * The service calls API-key mode only. It does not enable Vertex or enterprise mode, and it does not fall back from a blocked model to another model.
 * Free-tier prompts may be used by Google to improve its products. Generation requires `synthetic=True` and rejects `contains_personal_financial_data=True`.
 * Deterministic parsers, reconciliation, and repair remain the financial authority. AI has no database access.
-* Local Ollama is the planned provider for real financial content. It is not implemented in Stage 1.
+* Local Ollama (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`) is supported for redacted local statement extraction fallback.
 
-## Stage 1 — Provider configuration
+## Stage Status
 
-Status: code complete; live project check still blocked.
-
-Completed:
-
-* Configuration fields: `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_MAX_OUTPUT_TOKENS`.
-* Reusable `GeminiService` with model listing, synthetic generation, secret redaction, and free-tier gating.
-* Connection script: `backend/scripts/test_gemini_connection.py`.
-* `backend/requirements.txt`, `backend/.env.example`, and the frontend secret warning updated.
-* `.env` remains gitignored. The key was not written into source or documentation.
-
-Pending:
-
-* Add `GEMINI_API_KEY` to `backend/.env` (it is not in that file, the process environment, or the user/machine environment) and rerun `python scripts/test_gemini_connection.py`.
-* Confirm which models this API key can actually list, and confirm `gemini-4-hydrogen` is both listed and free for this project before any further Gemini call.
-
-Test results:
-
-* `pytest tests/test_gemini_service.py`: 13 passed (rechecked this session). `google-genai` 3.7.0 is installed in the project virtualenv.
-* Live script: exit code 2. Settings reported `configured=false`, model `gemini-4-hydrogen`, tier `free_tier`. No request was sent. No financial data was sent.
-* `backend/.env` is gitignored. The key value was not printed. The frontend env files do not define `GEMINI_API_KEY`.
-
-## Later stages
-
-Not started. Do not start these until Stage 1’s live check has been reviewed.
-
-* Stage 2: structured statement extraction and deterministic validation. Existing parsers stay primary; AI is a fallback.
-* Stage 3: audit findings for amounts, missing rows, cross-source duplicates, types, balances, and transfer candidates.
-* Stage 4: correction preview, approval, audit trail, and rollback. No unrestricted model access to the database.
-* Stage 5: AI Audit page.
-* Stage 6: regression, privacy, and documentation checks.
+* **Stage 1 — Provider configuration**: Complete. Live `scripts/test_gemini_connection.py` verified `gemini-4-hydrogen` (`free_tier`, `reply=PONG`, 50/3 tokens).
+* **Stage 2 — Statement parse fallback & deterministic validation**: Complete (`backend/app/services/statement_ai_parser.py`). Existing deterministic parsers stay primary; `Decimal`/date validation runs on any fallback output; personal financial text is blocked from unpaid Gemini.
+* **Stage 3 — Audit findings**: Complete (`backend/app/models/audit.py`, `backend/app/services/audit_service.py`) covering zero amounts, cross-source duplicates, running-balance mismatches, type/sign mismatches, unknown rows, and internal-transfer candidates.
+* **Stage 4 — Preview, approval, audit trail & rollback**: Complete (`POST /api/audit/findings/{id}/preview`, `/approve`, `/dismiss`, `/revisions/{id}/rollback`) with full `before_snapshot`/`after_snapshot` restoration.
+* **Stage 5 — AI Audit page & connection status**: Complete (`frontend/src/pages/Audit.tsx`, `/audit` route, `/api/ai/status`, `/api/ai/test-connection`).
+* **Stage 6 — Regression, privacy & documentation**: Complete (`backend/tests/test_ai_audit.py`, `backend/tests/test_gemini_service.py`, `HANDOVER.md`).

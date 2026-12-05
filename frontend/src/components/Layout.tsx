@@ -1,6 +1,6 @@
 import React from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
-import { LayoutDashboard, List, Upload, FileText, WalletCards, LogOut } from 'lucide-react';
+import { LayoutDashboard, List, Upload, FileText, WalletCards, ShieldCheck, LogOut } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import logo from '../assets/branding/fintrack f logo.png';
 
@@ -39,6 +39,10 @@ export const Layout: React.FC = () => {
           <NavLink to="/budget" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
             <WalletCards size={20} />
             <span>Monthly Plan</span>
+          </NavLink>
+          <NavLink to="/audit" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
+            <ShieldCheck size={20} />
+            <span>AI Audit</span>
           </NavLink>
         </nav>
 

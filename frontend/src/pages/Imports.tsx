@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { FileText, CheckCircle, AlertTriangle, XCircle, Clock, Mail, RefreshCw, Unplug } from 'lucide-react';
 import { API } from '../config';
 import { authFetch } from '../lib/api';
@@ -289,7 +290,12 @@ export const Imports: React.FC = () => {
                     </div>
                     {imp.error_message && (
                       <div className="import-error">
-                        <AlertTriangle size={14} /> {imp.error_message}
+                        <AlertTriangle size={14} /> {imp.error_message}{' '}
+                        {imp.status === 'NEEDS_REVIEW' && (
+                          <Link to="/audit" style={{ marginLeft: '0.5rem', color: 'var(--accent-primary)', textDecoration: 'underline' }}>
+                            Open AI Audit
+                          </Link>
+                        )}
                       </div>
                     )}
                   </div>

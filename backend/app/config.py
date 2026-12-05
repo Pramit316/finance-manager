@@ -87,6 +87,10 @@ class Settings(BaseSettings):
     GEMINI_MODEL: str = "gemini-4-hydrogen"
     GEMINI_MAX_OUTPUT_TOKENS: int = 256
 
+    # Optional local Ollama provider for real financial text assistance (never sent externally)
+    OLLAMA_BASE_URL: str = ""
+    OLLAMA_MODEL: str = ""
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
     @field_validator("DATABASE_URL", mode="after")

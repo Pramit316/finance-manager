@@ -10,6 +10,7 @@ import { Transactions } from './pages/Transactions'
 import { Upload } from './pages/Upload'
 import { Imports } from './pages/Imports'
 import { Budget } from './pages/Budget'
+import { Audit } from './pages/Audit'
 
 /**
  * Auth gate — shows Login when not authenticated,
@@ -39,6 +40,7 @@ function AuthGate() {
           <Route path="upload" element={<Upload />} />
           <Route path="imports" element={<Imports />} />
           <Route path="budget" element={<Budget />} />
+          <Route path="audit" element={<Audit />} />
         </Route>
       </Routes>
     </BrowserRouter>

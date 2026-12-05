@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.auth import verify_jwt
 from app.config import settings
-from app.api import accounts, imports, transactions, analytics, budgets, gmail
+from app.api import accounts, imports, transactions, analytics, budgets, gmail, ai, audit
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,8 @@ app.include_router(imports.router, prefix="/api/imports", tags=["imports"], depe
 app.include_router(transactions.router, prefix="/api/transactions", tags=["transactions"], dependencies=_auth)
 app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"], dependencies=_auth)
 app.include_router(budgets.router, prefix="/api/budgets", tags=["budgets"], dependencies=_auth)
+app.include_router(ai.router, prefix="/api/ai", tags=["ai"], dependencies=_auth)
+app.include_router(audit.router, prefix="/api/audit", tags=["audit"], dependencies=_auth)
 # Gmail callback is intentionally public; protected Gmail endpoints declare auth
 # dependencies individually and validate the Supabase user subject.
 app.include_router(gmail.router, prefix="/api/gmail", tags=["gmail"])

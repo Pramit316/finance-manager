@@ -177,7 +177,7 @@ CREATE TABLE IF NOT EXISTS alembic_version (
 
 -- Mark as current with the latest migration
 INSERT INTO alembic_version (version_num)
-VALUES ('d8e0f2a4b6c8')
+VALUES ('e9f1a3b5c7d9')
 ON CONFLICT DO NOTHING;
 
 
