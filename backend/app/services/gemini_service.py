@@ -11,9 +11,65 @@ Paid-only models are rejected and there is no automatic fallback to a paid model
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 
 from app.config import settings
+
+_STATE_LOCK = threading.Lock()
+_RUNTIME_STATE: dict[str, object] = {
+    "region_blocked": False,
+    "last_connected_ok": False,
+    "unavailable_reason": None,
+}
+
+
+def reset_runtime_state() -> None:
+    """Clear cached connectivity state (used by explicit connection checks and tests)."""
+    with _STATE_LOCK:
+        _RUNTIME_STATE["region_blocked"] = False
+        _RUNTIME_STATE["last_connected_ok"] = False
+        _RUNTIME_STATE["unavailable_reason"] = None
+
+
+def get_runtime_connection_info(svc: "GeminiService") -> dict[str, object]:
+    if not svc.configured:
+        return {
+            "connection_state": "not_configured",
+            "connected": False,
+            "unavailable_reason": "GEMINI_API_KEY is not configured.",
+        }
+    tier, reason = classify_model_tier(svc.model)
+    if tier != "free_tier":
+        return {
+            "connection_state": "unavailable",
+            "connected": False,
+            "unavailable_reason": reason,
+        }
+    with _STATE_LOCK:
+        if _RUNTIME_STATE["region_blocked"]:
+            return {
+                "connection_state": "unavailable",
+                "connected": False,
+                "unavailable_reason": _RUNTIME_STATE["unavailable_reason"],
+            }
+        if _RUNTIME_STATE["last_connected_ok"]:
+            return {
+                "connection_state": "connected",
+                "connected": True,
+                "unavailable_reason": None,
+            }
+        if _RUNTIME_STATE["unavailable_reason"]:
+            return {
+                "connection_state": "unavailable",
+                "connected": False,
+                "unavailable_reason": _RUNTIME_STATE["unavailable_reason"],
+            }
+    return {
+        "connection_state": "configured",
+        "connected": False,
+        "unavailable_reason": None,
+    }
 
 # Documented on the Gemini API model pages as of December 2026.
 # Hydrogen and Flash-Lite are available on the free tier.
@@ -92,6 +148,7 @@ class GeminiFunctionCallResult:
     text: str
     prompt_token_count: int | None = None
     output_token_count: int | None = None
+    tool_calls: tuple[dict, ...] = field(default_factory=tuple)
 
 
 def normalize_model_id(name: str) -> str:
@@ -222,6 +279,10 @@ class GeminiService:
         except Exception as exc:
             raise self._request_error(exc) from None
 
+        with _STATE_LOCK:
+            _RUNTIME_STATE["last_connected_ok"] = True
+            _RUNTIME_STATE["unavailable_reason"] = None
+
         text = str(getattr(response, "text", "") or "").strip()
         if not text:
             raise GeminiRequestError("Gemini returned no text.")
@@ -237,6 +298,7 @@ class GeminiService:
 
     def check_connection(self) -> GeminiTextResult:
         """Send one synthetic sentence. This does not include financial data."""
+        reset_runtime_state()
         return self.generate_text(SYNTHETIC_CONNECTION_PROMPT, synthetic=True)
 
     def select_tool_call(
@@ -247,7 +309,7 @@ class GeminiService:
         declarations: list[dict],
         contains_personal_financial_data: bool = False,
     ) -> GeminiFunctionCallResult:
-        """Interpret a privacy-filtered command and return a structured function call.
+        """Interpret a privacy-filtered command and return structured function call(s).
 
         Never receives raw financial records, account numbers, balances, or tool results.
         """
@@ -260,6 +322,15 @@ class GeminiService:
         cleaned = (sanitized_prompt or "").strip()
         if not cleaned:
             raise ValueError("Prompt is empty.")
+
+        with _STATE_LOCK:
+            if _RUNTIME_STATE["region_blocked"]:
+                raise GeminiRegionError(
+                    str(
+                        _RUNTIME_STATE["unavailable_reason"]
+                        or "Gemini API is unavailable in this server region."
+                    )
+                )
 
         self._require_free_tier_model()
         client = self._require_client()
@@ -298,17 +369,28 @@ class GeminiService:
         except Exception as exc:
             raise self._request_error(exc) from None
 
+        with _STATE_LOCK:
+            _RUNTIME_STATE["last_connected_ok"] = True
+            _RUNTIME_STATE["unavailable_reason"] = None
+
         usage = getattr(response, "usage_metadata", None)
         fn_calls = getattr(response, "function_calls", None) or []
-        chosen_name: str | None = None
-        chosen_args: dict = {}
-        if fn_calls:
-            first = fn_calls[0]
-            chosen_name = str(getattr(first, "name", "") or "").strip() or None
-            raw_args = getattr(first, "args", None) or {}
-            chosen_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        parsed_calls: list[dict] = []
+        for fc in fn_calls:
+            name = str(getattr(fc, "name", "") or "").strip()
+            raw_args = getattr(fc, "args", None) or {}
+            if name:
+                parsed_calls.append(
+                    {"name": name, "arguments": dict(raw_args) if isinstance(raw_args, dict) else {}}
+                )
 
-        text = str(getattr(response, "text", "") or "").strip()
+        chosen_name: str | None = parsed_calls[0]["name"] if parsed_calls else None
+        chosen_args: dict = parsed_calls[0]["arguments"] if parsed_calls else {}
+
+        text = ""
+        if not parsed_calls:
+            text = str(getattr(response, "text", "") or "").strip()
+
         return GeminiFunctionCallResult(
             provider=self.provider_name,
             model=self.model,
@@ -317,6 +399,7 @@ class GeminiService:
             text=text,
             prompt_token_count=_usage_count(usage, "prompt_token_count"),
             output_token_count=_usage_count(usage, "candidates_token_count"),
+            tool_calls=tuple(parsed_calls),
         )
 
     def _require_free_tier_model(self) -> None:
@@ -353,18 +436,27 @@ class GeminiService:
         message = redact_secrets(str(exc), self._api_key)
         lowered = message.lower()
         if "429" in lowered or "resource_exhausted" in lowered or "quota" in lowered or "rate limit" in lowered:
-            return GeminiQuotaError(
-                "Gemini free-tier quota is temporarily exhausted. Falling back to local processing."
-            )
+            err_msg = "Gemini free-tier quota is temporarily exhausted."
+            with _STATE_LOCK:
+                _RUNTIME_STATE["last_connected_ok"] = False
+                _RUNTIME_STATE["unavailable_reason"] = err_msg
+            return GeminiQuotaError(err_msg)
         if (
             "location is not supported" in lowered
-            or "region" in lowered
-            or "country" in lowered
             or "user location" in lowered
+            or "not available in your country" in lowered
+            or "country is not supported" in lowered
+            or ("failed_precondition" in lowered and ("location" in lowered or "country" in lowered or "region" in lowered))
         ):
-            return GeminiRegionError(
-                "Gemini API is unavailable in this region. Falling back to local processing."
-            )
+            err_msg = "Gemini API is unavailable in this server region."
+            with _STATE_LOCK:
+                _RUNTIME_STATE["region_blocked"] = True
+                _RUNTIME_STATE["last_connected_ok"] = False
+                _RUNTIME_STATE["unavailable_reason"] = err_msg
+            return GeminiRegionError(err_msg)
+        with _STATE_LOCK:
+            _RUNTIME_STATE["last_connected_ok"] = False
+            _RUNTIME_STATE["unavailable_reason"] = message or "Gemini request failed."
         return GeminiRequestError(message or "Gemini request failed.")
 
 

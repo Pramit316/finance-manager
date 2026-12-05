@@ -12,6 +12,8 @@ import {
   AlertTriangle,
   RefreshCw,
   MessageSquare,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { apiFetch, apiGet, apiPost } from '../lib/api';
 
@@ -46,27 +48,45 @@ interface ChatMessage {
     pending_action_id?: string;
     action_status?: 'PENDING' | 'CONFIRMED' | 'CANCELLED' | 'EXPIRED';
     revision_id?: string;
+    revision_ids?: string[];
     revision_status?: 'APPLIED' | 'ROLLED_BACK';
     can_undo?: boolean;
     kind?: string;
+    follow_up_suggestions?: string[];
     result?: Record<string, any>;
+    secondary_results?: Record<string, any>[];
   };
 }
 
 interface AiStatus {
-  gemini: { configured: boolean; model: string; tier: string; personal_data_blocked: boolean };
-  guards: { ai_db_writes_blocked: boolean; deterministic_validation_required: boolean };
+  gemini: {
+    configured: boolean;
+    connected?: boolean;
+    connection_state?: 'connected' | 'configured' | 'unavailable' | 'not_configured';
+    unavailable_reason?: string | null;
+    model: string;
+    tier: string;
+    personal_data_blocked: boolean;
+  };
+  ollama: {
+    configured: boolean;
+    model: string | null;
+  };
+  guards: {
+    ai_db_writes_blocked: boolean;
+    deterministic_validation_required: boolean;
+  };
 }
 
 const SUGGESTED_COMMANDS = [
+  'What issues did you find in my Financial Health check?',
+  'Apply all recommended changes in my financial checklist.',
   'Show my expenses for this month.',
   'Show me all uncategorised transactions.',
   'Check why my account balance is incorrect.',
   'Find transactions missing from Gmail sync.',
-  'Find and merge duplicate transactions.',
   'Categorise all Bhatbhateni payments as groceries.',
-  'Delete all unknown transactions with zero amounts.',
-  'Undo the last transaction correction.',
+  'Delete unknown transactions with zero amounts.',
 ];
 
 const KIND_LABELS: Record<string, string> = {
@@ -104,6 +124,162 @@ function humanKind(kind: string | null | undefined): string {
   return KIND_LABELS[kind] || kind;
 }
 
+/** Lightweight safe React Markdown renderer (headings, bold, italic, code, lists, tables). */
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const parts: React.ReactNode[] = [];
+  const regex = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let k = 0;
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith('**') && token.endsWith('**')) {
+      parts.push(<strong key={k++}>{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      parts.push(<code key={k++}>{token.slice(1, -1)}</code>);
+    } else if (token.startsWith('*') && token.endsWith('*')) {
+      parts.push(<em key={k++}>{token.slice(1, -1)}</em>);
+    }
+    lastIndex = regex.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+  return parts;
+}
+
+function MarkdownView({ content }: { content: string }) {
+  const lines = (content || '').split('\n');
+  const elements: React.ReactNode[] = [];
+  let i = 0;
+  let keyCounter = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Headings
+    if (trimmed.startsWith('### ')) {
+      elements.push(<h3 key={keyCounter++}>{renderInlineMarkdown(trimmed.slice(4))}</h3>);
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith('## ')) {
+      elements.push(<h2 key={keyCounter++}>{renderInlineMarkdown(trimmed.slice(3))}</h2>);
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith('# ')) {
+      elements.push(<h1 key={keyCounter++}>{renderInlineMarkdown(trimmed.slice(2))}</h1>);
+      i++;
+      continue;
+    }
+
+    // Markdown table
+    if (trimmed.startsWith('|') && i + 1 < lines.length && lines[i + 1].trim().startsWith('|')) {
+      const parseRow = (r: string) =>
+        r
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => c.trim());
+      const headers = parseRow(trimmed);
+      i += 2; // skip header & separator
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        rows.push(parseRow(lines[i]));
+        i++;
+      }
+      elements.push(
+        <div key={keyCounter++} style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: '8px' }}>
+          <table className="txn-table">
+            <thead>
+              <tr>
+                {headers.map((h, idx) => (
+                  <th key={idx}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, rIdx) => (
+                <tr key={rIdx}>
+                  {r.map((cell, cIdx) => (
+                    <td key={cIdx}>{renderInlineMarkdown(cell)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    // Unordered list
+    if (/^[-*]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        if (/^[-*]\s+/.test(cur)) {
+          items.push(cur.replace(/^[-*]\s+/, ''));
+          i++;
+        } else if (lines[i].startsWith('   ') && items.length > 0 && cur.startsWith('- ')) {
+          items[items.length - 1] += ` — ${cur.slice(2)}`;
+          i++;
+        } else {
+          break;
+        }
+      }
+      elements.push(
+        <ul key={keyCounter++}>
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        if (/^\d+\.\s+/.test(cur)) {
+          items.push(cur.replace(/^\d+\.\s+/, ''));
+          i++;
+        } else if (lines[i].startsWith('   ') && items.length > 0 && cur.startsWith('- ')) {
+          items[items.length - 1] += ` (${cur.slice(2)})`;
+          i++;
+        } else {
+          break;
+        }
+      }
+      elements.push(
+        <ol key={keyCounter++}>
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ol>,
+      );
+      continue;
+    }
+
+    elements.push(<p key={keyCounter++}>{renderInlineMarkdown(trimmed)}</p>);
+    i++;
+  }
+
+  return <div className="md-body">{elements}</div>;
+}
+
 export function Assistant() {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -112,8 +288,11 @@ export function Assistant() {
 
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [loadingStage, setLoadingStage] = useState('Reviewing your request...');
+  const [streamingText, setStreamingText] = useState('');
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const loadConversations = useCallback(async () => {
@@ -150,7 +329,7 @@ export function Assistant() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, sending]);
+  }, [messages, sending, streamingText]);
 
   const handleNewChat = () => {
     setActiveConvId(null);
@@ -174,11 +353,24 @@ export function Assistant() {
     }
   };
 
+  const contextualLoadingLabel = (text: string) => {
+    const low = text.toLowerCase();
+    if (low.includes('health') || low.includes('checklist') || low.includes('issue') || low.includes('recommended')) {
+      return 'Reviewing your Financial Health findings...';
+    }
+    if (low.includes('duplicate')) return 'Scanning for duplicate transactions...';
+    if (low.includes('undo') || low.includes('rollback')) return 'Preparing rollback preview...';
+    if (low.includes('categoris') || low.includes('categoriz')) return 'Matching merchant transactions...';
+    return 'Analyzing your financial records...';
+  };
+
   const sendPrompt = async (textOverride?: string) => {
     const promptText = (textOverride ?? input).trim();
     if (!promptText || sending) return;
 
     setSending(true);
+    setLoadingStage(contextualLoadingLabel(promptText));
+    setStreamingText('');
     setErrorMsg(null);
     if (!textOverride) setInput('');
 
@@ -194,20 +386,63 @@ export function Assistant() {
     ]);
 
     try {
-      const res = await apiPost<{
+      let finalPayload: {
         conversation_id: string;
         user_message: ChatMessage;
         assistant_message: ChatMessage;
-      }>('/api/ai/assistant/chat', {
-        message: promptText,
-        conversation_id: activeConvId,
+      } | null = null;
+
+      // Try SSE streaming endpoint first; fall back cleanly to JSON endpoint if unavailable
+      const streamRes = await apiFetch('/api/ai/assistant/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: promptText,
+          conversation_id: activeConvId,
+        }),
       });
 
-      setActiveConvId(res.conversation_id);
+      if (streamRes.ok && streamRes.body) {
+        const reader = streamRes.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+          for (const frame of frames) {
+            const line = frame.split('\n').find((l) => l.startsWith('data: '));
+            if (!line) continue;
+            const evt = JSON.parse(line.slice(6));
+            if (evt.type === 'status' && evt.text) {
+              setLoadingStage(evt.text);
+            } else if (evt.type === 'delta' && evt.text) {
+              setStreamingText((prev) => prev + evt.text);
+            } else if (evt.type === 'done' && evt.payload) {
+              finalPayload = evt.payload;
+            }
+          }
+        }
+      }
+
+      if (!finalPayload) {
+        finalPayload = await apiPost<{
+          conversation_id: string;
+          user_message: ChatMessage;
+          assistant_message: ChatMessage;
+        }>('/api/ai/assistant/chat', {
+          message: promptText,
+          conversation_id: activeConvId,
+        });
+      }
+
+      setActiveConvId(finalPayload.conversation_id);
       setMessages((prev) => [
         ...prev.filter((m) => m.id !== tempUserId),
-        res.user_message,
-        res.assistant_message,
+        finalPayload.user_message,
+        finalPayload.assistant_message,
       ]);
       await loadConversations();
     } catch (e: any) {
@@ -215,6 +450,7 @@ export function Assistant() {
       setErrorMsg(e?.message || 'Could not process your request.');
     } finally {
       setSending(false);
+      setStreamingText('');
     }
   };
 
@@ -225,6 +461,7 @@ export function Assistant() {
       const res = await apiPost<{
         status: string;
         primary_revision_id?: string | null;
+        revision_ids?: string[];
         assistant_message: ChatMessage;
       }>(`/api/ai/assistant/actions/${pendingActionId}/confirm`);
 
@@ -237,6 +474,7 @@ export function Assistant() {
                   ...m.metadata,
                   action_status: 'CONFIRMED' as const,
                   revision_id: res.primary_revision_id || undefined,
+                  revision_ids: res.revision_ids || undefined,
                 },
               }
             : m,
@@ -303,38 +541,65 @@ export function Assistant() {
     }
   };
 
-  const renderTransactionTable = (txns: TransactionSummary[]) => {
+  const renderCollapsibleTransactionTable = (
+    txns: TransactionSummary[],
+    tableKey: string,
+    defaultCollapsed = false,
+  ) => {
     if (!txns || txns.length === 0) return null;
+    const isExpanded = expandedTables[tableKey] ?? !defaultCollapsed;
+    const limit = isExpanded ? txns.length : 0;
+
     return (
-      <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: '8px' }}>
-        <table className="txn-table">
-          <thead>
-            <tr>
-              <th>Date</th>
-              <th>Description</th>
-              <th>Account</th>
-              <th>Source</th>
-              <th>Type</th>
-              <th>Category</th>
-              <th>Amount</th>
-            </tr>
-          </thead>
-          <tbody>
-            {txns.map((t) => (
-              <tr key={t.id}>
-                <td style={{ whiteSpace: 'nowrap' }}>{formatDate(t.date)}</td>
-                <td>{t.description}</td>
-                <td>{t.account_name || '—'}</td>
-                <td>{t.source_label}</td>
-                <td>{humanKind(t.transaction_kind)}</td>
-                <td>{t.category || 'Uncategorised'}</td>
-                <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
-                  {formatMoney(t.amount, t.currency)}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+        {defaultCollapsed && (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            style={{ alignSelf: 'flex-start', padding: '0.35rem 0.7rem', fontSize: '0.8rem' }}
+            onClick={() =>
+              setExpandedTables((prev) => ({ ...prev, [tableKey]: !isExpanded }))
+            }
+          >
+            {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            {isExpanded
+              ? `Hide affected transactions (${txns.length})`
+              : `Show affected transactions (${txns.length})`}
+          </button>
+        )}
+
+        {limit > 0 && (
+          <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: '8px' }}>
+            <table className="txn-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Description</th>
+                  <th>Account</th>
+                  <th>Source</th>
+                  <th>Type</th>
+                  <th>Category</th>
+                  <th>Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {txns.slice(0, limit).map((t) => (
+                  <tr key={t.id}>
+                    <td style={{ whiteSpace: 'nowrap' }}>{formatDate(t.date)}</td>
+                    <td>{t.description}</td>
+                    <td>{t.account_name || '—'}</td>
+                    <td>{t.source_label}</td>
+                    <td>{humanKind(t.transaction_kind)}</td>
+                    <td>{t.category || 'Uncategorised'}</td>
+                    <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                      {formatMoney(t.amount, t.currency)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     );
   };
@@ -352,9 +617,12 @@ export function Assistant() {
     const pendingId: string | undefined = msg.metadata?.pending_action_id || res.pending_action_id;
     const actionStatus = msg.metadata?.action_status || 'PENDING';
     const isBusy = Boolean(pendingId && busyActionId === pendingId);
+    const tableKey = `preview-${msg.id}`;
+    const shouldCollapseByDefault = orderedIds.length > 5;
+    const showTable = expandedTables[tableKey] ?? !shouldCollapseByDefault;
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+      <div className="assistant-action-card">
         {res.human_impacts && res.human_impacts.length > 0 && (
           <div className="impact-list">
             {(res.human_impacts as string[]).map((line, i) => (
@@ -367,86 +635,106 @@ export function Assistant() {
         )}
 
         {orderedIds.length > 0 && (
-          <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: '8px' }}>
-            <table className="txn-table">
-              <thead>
-                <tr>
-                  <th>Date</th>
-                  <th>Description</th>
-                  <th>Amount</th>
-                  <th>Type</th>
-                  <th>Category</th>
-                  <th>Account</th>
-                </tr>
-              </thead>
-              <tbody>
-                {orderedIds.map((id) => {
-                  const b = beforeMap.get(id);
-                  const a = afterMap.get(id);
-                  const row = b || a;
-                  if (!row) return null;
-                  const deleted = deletedSet.has(id);
-                  const amtChanged = !deleted && b && a && b.amount !== a.amount;
-                  const kindChanged = !deleted && b && a && b.transaction_kind !== a.transaction_kind;
-                  const catChanged = !deleted && b && a && (b.category || '') !== (a.category || '');
+          <>
+            {shouldCollapseByDefault && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ alignSelf: 'flex-start', padding: '0.35rem 0.7rem', fontSize: '0.8rem' }}
+                onClick={() =>
+                  setExpandedTables((prev) => ({ ...prev, [tableKey]: !showTable }))
+                }
+              >
+                {showTable ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                {showTable
+                  ? `Hide Before & After details (${orderedIds.length} records)`
+                  : `View Before & After details (${orderedIds.length} records)`}
+              </button>
+            )}
 
-                  return (
-                    <tr key={id} style={deleted ? { opacity: 0.72 } : undefined}>
-                      <td style={{ whiteSpace: 'nowrap' }}>{formatDate(row.date)}</td>
-                      <td>
-                        <div>{row.description}</div>
-                        {deleted && (
-                          <span
-                            className="source-badge"
-                            style={{
-                              marginTop: '0.2rem',
-                              background: 'rgba(239, 68, 68, 0.14)',
-                              color: '#f87171',
-                              borderColor: 'rgba(239, 68, 68, 0.35)',
-                            }}
-                          >
-                            Will Remove
-                          </span>
-                        )}
-                      </td>
-                      <td>
-                        {deleted ? (
-                          <span style={{ textDecoration: 'line-through', color: '#f87171' }}>
-                            {formatMoney(row.amount, row.currency)}
-                          </span>
-                        ) : amtChanged && b && a ? (
-                          <span className="diff-cell-changed" style={{ padding: '0.12rem 0.35rem' }}>
-                            {formatMoney(b.amount, b.currency)} → {formatMoney(a.amount, a.currency)}
-                          </span>
-                        ) : (
-                          formatMoney(row.amount, row.currency)
-                        )}
-                      </td>
-                      <td>
-                        {kindChanged && b && a ? (
-                          <span className="diff-cell-changed" style={{ padding: '0.12rem 0.35rem' }}>
-                            {humanKind(b.transaction_kind)} → {humanKind(a.transaction_kind)}
-                          </span>
-                        ) : (
-                          humanKind(row.transaction_kind)
-                        )}
-                      </td>
-                      <td>
-                        {catChanged && b && a ? (
-                          <span className="diff-cell-changed" style={{ padding: '0.12rem 0.35rem' }}>
-                            {b.category || 'None'} → {a.category || 'None'}
-                          </span>
-                        ) : (
-                          row.category || 'Uncategorised'
-                        )}
-                      </td>
-                      <td>{row.account_name || '—'}</td>
+            {showTable && (
+              <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: '8px' }}>
+                <table className="txn-table">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Description</th>
+                      <th>Amount</th>
+                      <th>Type</th>
+                      <th>Category</th>
+                      <th>Account</th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                  </thead>
+                  <tbody>
+                    {orderedIds.map((id) => {
+                      const b = beforeMap.get(id);
+                      const a = afterMap.get(id);
+                      const row = b || a;
+                      if (!row) return null;
+                      const deleted = deletedSet.has(id);
+                      const amtChanged = !deleted && b && a && b.amount !== a.amount;
+                      const kindChanged = !deleted && b && a && b.transaction_kind !== a.transaction_kind;
+                      const catChanged = !deleted && b && a && (b.category || '') !== (a.category || '');
+
+                      return (
+                        <tr key={id} style={deleted ? { opacity: 0.72 } : undefined}>
+                          <td style={{ whiteSpace: 'nowrap' }}>{formatDate(row.date)}</td>
+                          <td>
+                            <div>{row.description}</div>
+                            {deleted && (
+                              <span
+                                className="source-badge"
+                                style={{
+                                  marginTop: '0.2rem',
+                                  background: 'rgba(239, 68, 68, 0.14)',
+                                  color: '#f87171',
+                                  borderColor: 'rgba(239, 68, 68, 0.35)',
+                                }}
+                              >
+                                Will Remove
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            {deleted ? (
+                              <span style={{ textDecoration: 'line-through', color: '#f87171' }}>
+                                {formatMoney(row.amount, row.currency)}
+                              </span>
+                            ) : amtChanged && b && a ? (
+                              <span className="diff-cell-changed" style={{ padding: '0.12rem 0.35rem' }}>
+                                {formatMoney(b.amount, b.currency)} → {formatMoney(a.amount, a.currency)}
+                              </span>
+                            ) : (
+                              formatMoney(row.amount, row.currency)
+                            )}
+                          </td>
+                          <td>
+                            {kindChanged && b && a ? (
+                              <span className="diff-cell-changed" style={{ padding: '0.12rem 0.35rem' }}>
+                                {humanKind(b.transaction_kind)} → {humanKind(a.transaction_kind)}
+                              </span>
+                            ) : (
+                              humanKind(row.transaction_kind)
+                            )}
+                          </td>
+                          <td>
+                            {catChanged && b && a ? (
+                              <span className="diff-cell-changed" style={{ padding: '0.12rem 0.35rem' }}>
+                                {b.category || 'None'} → {a.category || 'None'}
+                              </span>
+                            ) : (
+                              row.category || 'Uncategorised'
+                            )}
+                          </td>
+                          <td>{row.account_name || '—'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
         )}
 
         {pendingId && (
@@ -495,60 +783,27 @@ export function Assistant() {
     );
   };
 
-  const renderResultBody = (msg: ChatMessage) => {
-    const meta = msg.metadata || {};
-    const res = meta.result || {};
-
-    if (meta.kind === 'action_executed' && meta.revision_id) {
-      const undone = meta.revision_status === 'ROLLED_BACK';
-      return (
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-          {meta.can_undo && !undone && (
-            <button
-              className="btn-warning"
-              disabled={busyActionId === meta.revision_id}
-              onClick={() => handleUndoRevision(meta.revision_id!)}
-            >
-              <RotateCcw size={14} />
-              {busyActionId === meta.revision_id ? 'Undoing...' : 'Undo This Action'}
-            </button>
-          )}
-          {undone && (
-            <span className="source-badge" style={{ color: '#fbbf24' }}>
-              Undone — previous values restored
-            </span>
-          )}
-        </div>
-      );
-    }
+  const renderSingleResultCard = (msg: ChatMessage, res: Record<string, any>, keySuffix = '') => {
+    if (!res || !res.kind) return null;
 
     if (res.kind === 'write_preview') {
       return renderWritePreview(msg, res);
     }
 
     if (res.kind === 'transaction_list') {
-      return renderTransactionTable(res.transactions || []);
+      const txns: TransactionSummary[] = res.transactions || [];
+      return renderCollapsibleTransactionTable(txns, `txns-${msg.id}-${keySuffix}`, txns.length > 8);
     }
 
     if (res.kind === 'duplicate_list' && res.duplicates?.length) {
       return (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
-          {(res.duplicates as any[]).map((d, idx) => (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+          {(res.duplicates as any[]).slice(0, 6).map((d, idx) => (
             <div key={idx} className="candidate-card">
               <div style={{ fontWeight: 600 }}>{d.title}</div>
               <div style={{ color: 'var(--text-secondary)', fontSize: '0.8rem', marginTop: '0.2rem' }}>
                 {d.explanation}
               </div>
-              {d.primary_transaction && (
-                <div style={{ marginTop: '0.35rem', fontSize: '0.82rem' }}>
-                  Primary: {d.primary_transaction.description} ({formatMoney(d.primary_transaction.amount, d.primary_transaction.currency)} · {d.primary_transaction.source_label})
-                </div>
-              )}
-              {d.duplicate_transaction && (
-                <div style={{ marginTop: '0.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                  Duplicate: {d.duplicate_transaction.description} ({formatMoney(d.duplicate_transaction.amount, d.duplicate_transaction.currency)} · {d.duplicate_transaction.source_label})
-                </div>
-              )}
             </div>
           ))}
         </div>
@@ -582,87 +837,102 @@ export function Assistant() {
 
     if (res.kind === 'balance_summary' && res.accounts?.length) {
       return (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-          <div className="candidate-grid">
-            {(res.accounts as any[]).map((a) => (
-              <div key={a.account_id} className="candidate-card">
-                <div style={{ fontWeight: 600 }}>{a.account_name}</div>
-                <div style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>{a.institution}</div>
-                <div style={{ fontSize: '1.05rem', fontWeight: 700, marginTop: '0.35rem' }}>
-                  {formatMoney(a.latest_balance, a.currency)}
-                </div>
-                {a.latest_balance_date && (
-                  <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
-                    As of {formatDate(a.latest_balance_date)}
-                  </div>
-                )}
+        <div className="candidate-grid">
+          {(res.accounts as any[]).map((a) => (
+            <div key={a.account_id} className="candidate-card">
+              <div style={{ fontWeight: 600 }}>{a.account_name}</div>
+              <div style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>{a.institution}</div>
+              <div style={{ fontSize: '1.05rem', fontWeight: 700, marginTop: '0.35rem' }}>
+                {formatMoney(a.latest_balance, a.currency)}
               </div>
-            ))}
-          </div>
-          {res.balance_issues?.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-              {(res.balance_issues as any[]).map((iss, idx) => (
-                <div key={idx} className="candidate-card" style={{ borderColor: 'rgba(245, 158, 11, 0.35)' }}>
-                  <div style={{ fontWeight: 600, color: '#fbbf24' }}>{iss.title}</div>
-                  <div style={{ fontSize: '0.81rem', color: 'var(--text-secondary)' }}>{iss.explanation}</div>
+              {a.latest_balance_date && (
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                  As of {formatDate(a.latest_balance_date)}
                 </div>
-              ))}
+              )}
             </div>
-          )}
+          ))}
         </div>
       );
     }
 
-    if (res.kind === 'audit_report') {
-      return (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-          {res.failed_statement_reconciliations?.length > 0 && (
-            <div>
-              <div style={{ fontSize: '0.82rem', fontWeight: 600, color: '#fbbf24', marginBottom: '0.35rem' }}>
-                Statement Balance Mismatches
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                {(res.failed_statement_reconciliations as any[]).map((f, idx) => (
-                  <div key={idx} className="candidate-card" style={{ borderColor: 'rgba(245,158,11,0.35)' }}>
-                    <div style={{ fontWeight: 600 }}>{f.filename} ({f.source})</div>
-                    <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                      Difference: {formatMoney(f.difference)} {f.error ? `· ${f.error}` : ''}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {res.issues?.length > 0 && (
-            <div>
-              <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>
-                Detected Audit Issues ({res.issues.length})
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                {(res.issues as any[]).slice(0, 8).map((iss, idx) => (
-                  <div key={idx} className="candidate-card">
-                    <div style={{ fontWeight: 600 }}>{iss.title}</div>
-                    <div style={{ fontSize: '0.81rem', color: 'var(--text-secondary)' }}>{iss.explanation}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {res.missing_from_gmail_transactions?.length > 0 && (
-            <div>
-              <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>
-                Statement Transactions Without a Gmail Alert Match ({res.missing_from_gmail_count})
-              </div>
-              {renderTransactionTable(res.missing_from_gmail_transactions)}
-            </div>
-          )}
-        </div>
+    if (res.kind === 'audit_report' && res.missing_from_gmail_transactions?.length) {
+      return renderCollapsibleTransactionTable(
+        res.missing_from_gmail_transactions,
+        `gmail-${msg.id}-${keySuffix}`,
+        true,
       );
     }
 
     return null;
+  };
+
+  const renderResultBody = (msg: ChatMessage) => {
+    const meta = msg.metadata || {};
+    const res = meta.result || {};
+
+    return (
+      <>
+        {meta.kind === 'action_executed' && meta.revision_id && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+            {meta.can_undo && meta.revision_status !== 'ROLLED_BACK' && (
+              <button
+                className="btn-warning"
+                disabled={busyActionId === meta.revision_id}
+                onClick={() => handleUndoRevision(meta.revision_id!)}
+              >
+                <RotateCcw size={14} />
+                {busyActionId === meta.revision_id ? 'Undoing...' : 'Undo This Action'}
+              </button>
+            )}
+            {meta.revision_status === 'ROLLED_BACK' && (
+              <span className="source-badge" style={{ color: '#fbbf24' }}>
+                Undone — previous values restored
+              </span>
+            )}
+          </div>
+        )}
+
+        {renderSingleResultCard(msg, res, 'primary')}
+
+        {meta.secondary_results?.map((sec, idx) => (
+          <React.Fragment key={idx}>{renderSingleResultCard(msg, sec, `sec-${idx}`)}</React.Fragment>
+        ))}
+
+        {meta.follow_up_suggestions && meta.follow_up_suggestions.length > 0 && (
+          <div className="followup-chips">
+            {meta.follow_up_suggestions.map((sug) => (
+              <button
+                key={sug}
+                type="button"
+                className="followup-chip"
+                disabled={sending}
+                onClick={() => sendPrompt(sug)}
+              >
+                {sug}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {(meta.tool_name || meta.interpreter_mode) && (
+          <details style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.15rem' }}>
+            <summary style={{ cursor: 'pointer' }}>Developer Diagnostics</summary>
+            <div style={{ marginTop: '0.35rem', padding: '0.45rem 0.6rem', background: 'var(--bg-secondary)', borderRadius: '6px' }}>
+              Mode: {meta.interpreter_mode || '—'} · Tool: {meta.tool_name || 'conversational'}
+            </div>
+          </details>
+        )}
+      </>
+    );
+  };
+
+  const connectionBadgeLabel = () => {
+    const state = aiStatus?.gemini.connection_state;
+    if (state === 'connected') return `Gemini Connected (${aiStatus?.gemini.model})`;
+    if (state === 'unavailable') return 'Built-in Financial Assistant Active';
+    if (state === 'configured') return `Gemini Intent Ready (${aiStatus?.gemini.model})`;
+    return 'Built-in Financial Assistant Mode';
   };
 
   return (
@@ -677,18 +947,28 @@ export function Assistant() {
             AI Financial Assistant
           </h1>
           <p className="page-subtitle">
-            Ask questions or run cleanups in plain language. Every write shows a preview and requires confirmation before changing your records.
+            Ask naturally about your Financial Health findings, recommended corrections, spending, or transactions. Every write requires your confirmation.
           </p>
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
           <span className="source-badge" style={{ color: '#34d399', borderColor: 'rgba(16, 185, 129, 0.35)' }}>
             <ShieldCheck size={14} style={{ marginRight: '0.3rem' }} />
-            Personal data kept off unpaid cloud AI
+            Financial data stays private
           </span>
-          <span className="source-badge">
+          <span
+            className="source-badge"
+            title={aiStatus?.gemini.unavailable_reason || undefined}
+            style={
+              aiStatus?.gemini.connection_state === 'connected'
+                ? { color: '#34d399', borderColor: 'rgba(16, 185, 129, 0.35)' }
+                : aiStatus?.gemini.connection_state === 'unavailable'
+                  ? { color: '#fbbf24', borderColor: 'rgba(245, 158, 11, 0.35)' }
+                  : undefined
+            }
+          >
             <Sparkles size={14} style={{ marginRight: '0.3rem' }} />
-            {aiStatus?.gemini.configured ? `Gemini Intent (${aiStatus.gemini.model})` : 'Local Intent Mode'}
+            {connectionBadgeLabel()}
           </span>
         </div>
       </div>
@@ -706,7 +986,6 @@ export function Assistant() {
       )}
 
       <div className="assistant-shell">
-        {/* Conversation History Sidebar */}
         <aside className="assistant-sidebar">
           <button className="btn btn-primary" style={{ width: '100%', justifyContent: 'center' }} onClick={handleNewChat}>
             <Plus size={16} />
@@ -720,7 +999,7 @@ export function Assistant() {
           <div className="assistant-conv-list">
             {conversations.length === 0 ? (
               <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', padding: '0.5rem' }}>
-                Your recent chats will appear here.
+                Your conversations will appear here.
               </div>
             ) : (
               conversations.map((c) => (
@@ -757,7 +1036,6 @@ export function Assistant() {
           </div>
         </aside>
 
-        {/* Main Chat Area */}
         <section className="assistant-chat-panel">
           <div className="assistant-messages">
             {messages.length === 0 ? (
@@ -765,10 +1043,10 @@ export function Assistant() {
                 <div style={{ textAlign: 'center', marginBottom: '1rem' }}>
                   <Bot size={36} style={{ color: 'var(--accent-primary)', marginBottom: '0.45rem' }} />
                   <h2 style={{ margin: '0 0 0.35rem', fontSize: '1.15rem' }}>
-                    What would you like to check or clean up?
+                    How can I help with your finances today?
                   </h2>
                   <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
-                    Choose a suggested command below or type your own instruction.
+                    Ask about your Financial Health findings, recommended corrections, spending totals, or start with a suggestion below.
                   </p>
                 </div>
 
@@ -793,16 +1071,9 @@ export function Assistant() {
                   </div>
                 ) : (
                   <div key={msg.id} className="assistant-bubble-ai">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                        <Bot size={14} style={{ color: 'var(--accent-primary)' }} />
-                        <span>FinTrack Assistant</span>
-                        {msg.metadata?.interpreter_mode && (
-                          <span className="source-badge" style={{ fontSize: '0.72rem' }}>
-                            {msg.metadata.interpreter_mode}
-                          </span>
-                        )}
-                      </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                      <Bot size={14} style={{ color: 'var(--accent-primary)' }} />
+                      <span>FinTrack Assistant</span>
                     </div>
 
                     {msg.metadata?.notice && (
@@ -812,9 +1083,7 @@ export function Assistant() {
                       </div>
                     )}
 
-                    <div style={{ fontSize: '0.94rem', lineHeight: 1.5, color: 'var(--text-primary)' }}>
-                      {msg.content}
-                    </div>
+                    <MarkdownView content={msg.content} />
 
                     {renderResultBody(msg)}
                   </div>
@@ -823,9 +1092,12 @@ export function Assistant() {
             )}
 
             {sending && (
-              <div className="assistant-bubble-ai" style={{ flexDirection: 'row', alignItems: 'center', gap: '0.6rem', color: 'var(--text-secondary)' }}>
-                <RefreshCw size={16} className="spin" />
-                <span>Interpreting instruction and running deterministic checks...</span>
+              <div className="assistant-bubble-ai">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', color: 'var(--text-secondary)', fontSize: '0.86rem' }}>
+                  <RefreshCw size={15} className="spin" />
+                  <span>{loadingStage}</span>
+                </div>
+                {streamingText && <MarkdownView content={streamingText} />}
               </div>
             )}
             <div ref={messagesEndRef} />
@@ -840,7 +1112,7 @@ export function Assistant() {
           >
             <textarea
               className="assistant-textarea"
-              placeholder="Ask e.g. 'Show my expenses for this month' or 'Categorise all Bhatbhateni payments as groceries'..."
+              placeholder="Ask about Financial Health issues, apply recommended fixes, undo changes, or check expenses..."
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {

@@ -7,6 +7,7 @@ from typing import Optional
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -21,6 +22,7 @@ from app.services.gemini_service import (
     GeminiServiceError,
     GeminiTierError,
     classify_model_tier,
+    get_runtime_connection_info,
 )
 from app.services.statement_ai_parser import assist_statement_parse
 
@@ -39,10 +41,14 @@ def get_ai_status():
     """Return backend-only AI provider status and privacy guards without exposing secrets."""
     svc = GeminiService.from_settings()
     tier, reason = classify_model_tier(svc.model)
+    conn_info = get_runtime_connection_info(svc)
     ollama_configured = bool(settings.OLLAMA_BASE_URL.strip() and settings.OLLAMA_MODEL.strip())
     return {
         "gemini": {
             "configured": svc.configured,
+            "connected": conn_info["connected"],
+            "connection_state": conn_info["connection_state"],
+            "unavailable_reason": conn_info["unavailable_reason"],
             "model": svc.model,
             "tier": tier,
             "tier_reason": reason,
@@ -230,6 +236,27 @@ def assistant_chat(
             conversation_id=req.conversation_id,
             actor_user_id=_actor_user_id(user),
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/assistant/chat/stream")
+def assistant_chat_stream(
+    req: AssistantChatRequest,
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    actor_id = _actor_user_id(user)
+    try:
+        gen = ai_assistant_service.stream_chat_message(
+            db,
+            message=req.message,
+            conversation_id=req.conversation_id,
+            actor_user_id=actor_id,
+        )
+        return StreamingResponse(gen, media_type="text/event-stream")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:

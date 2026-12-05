@@ -43,6 +43,15 @@ ALLOWED_TOOL_NAMES: tuple[str, ...] = (
     "preview_merge_duplicates",
     "preview_reconciliation",
     "preview_undo_last_correction",
+    # Financial Health / Audit integration tools
+    "get_financial_health_summary",
+    "list_open_audit_findings",
+    "get_audit_finding_details",
+    "explain_audit_finding",
+    "preview_audit_correction",
+    "preview_bulk_audit_corrections",
+    "get_correction_history",
+    "preview_rollback",
 )
 
 READ_ONLY_TOOLS: set[str] = {
@@ -55,6 +64,11 @@ READ_ONLY_TOOLS: set[str] = {
     "calculate_expenses",
     "calculate_account_balance",
     "get_category_summary",
+    "get_financial_health_summary",
+    "list_open_audit_findings",
+    "get_audit_finding_details",
+    "explain_audit_finding",
+    "get_correction_history",
 }
 
 WRITE_PREVIEW_TOOLS: set[str] = {
@@ -64,6 +78,19 @@ WRITE_PREVIEW_TOOLS: set[str] = {
     "preview_merge_duplicates",
     "preview_reconciliation",
     "preview_undo_last_correction",
+    "preview_audit_correction",
+    "preview_bulk_audit_corrections",
+    "preview_rollback",
+}
+
+_HUMAN_FINDING_LABELS: dict[str, str] = {
+    "ZERO_AMOUNT": "Transactions Missing an Amount",
+    "CROSS_SOURCE_DUPLICATE": "Possible Duplicate Transactions",
+    "AMBIGUOUS_MATCH": "Uncertain Matches Requiring Review",
+    "INTERNAL_TRANSFER_CANDIDATE": "Internal Transfers Counted as Income or Spending",
+    "TYPE_MISMATCH": "Transaction Direction Mismatches",
+    "UNCLASSIFIED_UNKNOWN": "Uncategorised Transactions",
+    "RUNNING_BALANCE_MISMATCH": "Running Balance Mismatches",
 }
 
 _CATEGORY_CANONICAL = {c.lower(): c for c in classification.CATEGORIES}
@@ -1197,62 +1224,727 @@ def tool_preview_undo_last_correction(
     args: dict[str, Any],
     conversation_id: uuid.UUID,
     actor_user_id: str,
+    context_refs: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    rev_id_raw = args.get("revision_id")
-    q = db.query(AuditRevision).filter(AuditRevision.status == "APPLIED")
-    if actor_user_id != "local-development-user":
-        q = q.filter(AuditRevision.applied_by == actor_user_id)
-    if rev_id_raw:
-        rev = q.filter(AuditRevision.id == uuid.UUID(str(rev_id_raw))).first()
-    else:
-        rev = q.order_by(AuditRevision.applied_at.desc()).first()
+    return tool_preview_rollback(
+        db,
+        args=args,
+        conversation_id=conversation_id,
+        actor_user_id=actor_user_id,
+        context_refs=context_refs,
+    )
 
-    if not rev:
-        return {
-            "tool": "preview_undo_last_correction",
-            "kind": "no_changes",
-            "message": "There are no applied corrections available to undo.",
-        }
+
+# ── Financial Health / Audit Integration Tools ───────────────────────────────
+
+
+def _human_finding_label(finding_type: str) -> str:
+    return _HUMAN_FINDING_LABELS.get(finding_type, finding_type.replace("_", " ").title())
+
+
+def _is_auto_fixable(f: AuditFinding) -> bool:
+    return f.suggested_action not in ("REQUEST_REIMPORT", "REVIEW_MANUALLY")
+
+
+def _explain_why_manual(f: AuditFinding) -> str:
+    if f.finding_type == "AMBIGUOUS_MATCH":
+        return "Multiple possible matching alerts were found, so FinTrack requires your manual choice to avoid merging the wrong transaction."
+    if f.finding_type == "RUNNING_BALANCE_MISMATCH":
+        return "Running balance continuity broke here (likely a missing or out-of-order statement row), which requires checking the original statement."
+    if f.finding_type == "ZERO_AMOUNT":
+        return "No unique Gmail alert or continuous running-balance difference was available to infer the missing Rs. 0.00 amount safely."
+    return f.explanation or "Requires manual investigation before modifying financial records."
+
+
+def _finding_summary_dict(
+    f: AuditFinding,
+    *,
+    index: int,
+    acct_map: dict[uuid.UUID, Account],
+    txn_map: dict[uuid.UUID, Transaction],
+) -> dict[str, Any]:
+    txn = txn_map.get(f.transaction_id) if f.transaction_id else None
+    rel = txn_map.get(f.related_transaction_id) if f.related_transaction_id else None
+    auto_fix = _is_auto_fixable(f)
+    return {
+        "index": index,
+        "finding_id": str(f.id),
+        "finding_type": f.finding_type,
+        "human_type": _human_finding_label(f.finding_type),
+        "severity": f.severity,
+        "can_auto_fix": auto_fix,
+        "title": f.title,
+        "explanation": f.explanation,
+        "manual_reason": None if auto_fix else _explain_why_manual(f),
+        "transaction": audit_service.summarize_transaction_for_ui(txn, acct_map),
+        "related_transaction": audit_service.summarize_transaction_for_ui(rel, acct_map),
+    }
+
+
+def _load_open_findings(
+    db: Session,
+    *,
+    account_name: Optional[str] = None,
+    finding_type: Optional[str] = None,
+    severity: Optional[str] = None,
+    auto_fixable_only: bool = False,
+) -> tuple[list[AuditFinding], dict[uuid.UUID, Account], dict[uuid.UUID, Transaction]]:
+    acct_ids = _resolve_account_ids(db, account_name=account_name)
+    target_acct = acct_ids[0] if acct_ids and len(acct_ids) == 1 else None
+    audit_service.scan_audit_findings(db, account_id=target_acct)
+
+    q = db.query(AuditFinding).filter(AuditFinding.status.in_(("OPEN", "PREVIEWED")))
+    if acct_ids is not None:
+        if len(acct_ids) == 0:
+            return [], _account_map(db), {}
+        q = q.filter(AuditFinding.account_id.in_(acct_ids))
+    if finding_type:
+        q = q.filter(AuditFinding.finding_type == finding_type.upper())
+    if severity:
+        q = q.filter(AuditFinding.severity == severity.upper())
+    if auto_fixable_only:
+        q = q.filter(AuditFinding.suggested_action.notin_(("REQUEST_REIMPORT", "REVIEW_MANUALLY")))
+
+    items = q.order_by(AuditFinding.created_at.desc()).all()
+    # Deterministic priority sort: auto-fixable & HIGH first so "first three" is intuitive and stable
+    sev_rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+    items.sort(key=lambda x: (0 if _is_auto_fixable(x) else 1, sev_rank.get(x.severity, 9), x.finding_type, str(x.id)))
 
     acct_map = _account_map(db)
-    before_raw = (rev.before_snapshot or {}).get("transactions") or []
-    after_raw = (rev.after_snapshot or {}).get("transactions") or []
-    # When undoing, "before" of undo is current (`after_raw`) and "after" of undo is restored (`before_raw`)
-    before_ui = audit_service._enrich_serialized_txns(after_raw, acct_map)
-    after_ui = audit_service._enrich_serialized_txns(before_raw, acct_map)
-    title = (rev.before_snapshot or {}).get("summary_title") or rev.action_type.replace("_", " ").title()
-    human_impacts = [
-        f"Restores {len(after_ui)} transaction record(s) to their exact state before \"{title}\"",
-        "Marks that revision as Undone in Change History",
+    needed_ids: set[uuid.UUID] = set()
+    for f in items:
+        if f.transaction_id:
+            needed_ids.add(f.transaction_id)
+        if f.related_transaction_id:
+            needed_ids.add(f.related_transaction_id)
+        for cid in (f.proposed_patch or {}).get("candidate_ids") or []:
+            try:
+                needed_ids.add(uuid.UUID(str(cid)))
+            except ValueError:
+                pass
+    txn_map = (
+        {t.id: t for t in db.query(Transaction).filter(Transaction.id.in_(needed_ids)).all()}
+        if needed_ids
+        else {}
+    )
+    return items, acct_map, txn_map
+
+
+def _resolve_finding_from_args(
+    db: Session,
+    args: dict[str, Any],
+    context_refs: Optional[dict[str, Any]] = None,
+) -> Optional[AuditFinding]:
+    fid_raw = args.get("finding_id")
+    if fid_raw:
+        try:
+            return db.query(AuditFinding).filter(AuditFinding.id == uuid.UUID(str(fid_raw))).first()
+        except ValueError:
+            pass
+
+    ord_idx = args.get("ordinal_index") or args.get("index")
+    listed_ids = (context_refs or {}).get("listed_finding_ids") or []
+    if ord_idx is not None:
+        idx = int(ord_idx) - 1
+        if 0 <= idx < len(listed_ids):
+            return db.query(AuditFinding).filter(AuditFinding.id == uuid.UUID(str(listed_ids[idx]))).first()
+        # Fallback to live sorted list
+        items, _, _ = _load_open_findings(db)
+        if 0 <= idx < len(items):
+            return items[idx]
+
+    if listed_ids:
+        return db.query(AuditFinding).filter(AuditFinding.id == uuid.UUID(str(listed_ids[0]))).first()
+    return None
+
+
+def tool_get_financial_health_summary(db: Session, *, args: dict[str, Any]) -> dict[str, Any]:
+    items, acct_map, txn_map = _load_open_findings(db, account_name=args.get("account_name"))
+    auto_fixable = [f for f in items if _is_auto_fixable(f)]
+    manual_review = [f for f in items if not _is_auto_fixable(f)]
+
+    applied_count = db.query(AuditFinding).filter(AuditFinding.status == "APPLIED").count()
+    dismissed_count = db.query(AuditFinding).filter(AuditFinding.status == "DISMISSED").count()
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for f in items:
+        g = grouped.setdefault(
+            f.finding_type,
+            {
+                "finding_type": f.finding_type,
+                "label": _human_finding_label(f.finding_type),
+                "total": 0,
+                "auto_fixable": 0,
+                "manual_review": 0,
+            },
+        )
+        g["total"] += 1
+        if _is_auto_fixable(f):
+            g["auto_fixable"] += 1
+        else:
+            g["manual_review"] += 1
+
+    preview_items = [
+        _finding_summary_dict(f, index=i + 1, acct_map=acct_map, txn_map=txn_map)
+        for i, f in enumerate(items[:10])
     ]
+
+    if not items:
+        msg = (
+            f"### Financial Health Summary\n\n"
+            f"Everything looks healthy! You have **0 open issues** "
+            f"({applied_count} previously fixed, {dismissed_count} ignored)."
+        )
+    else:
+        lines = [
+            "### Financial Health Summary\n",
+            f"- **Open issues:** {len(items)} ({len(auto_fixable)} safely auto-fixable, {len(manual_review)} needing manual review)",
+            f"- **Fixed so far:** {applied_count} · **Ignored:** {dismissed_count}\n",
+            "**Breakdown by issue type:**",
+        ]
+        for g in grouped.values():
+            lines.append(
+                f"- **{g['label']}**: {g['total']} ({g['auto_fixable']} auto-fixable, {g['manual_review']} manual check)"
+            )
+        if auto_fixable:
+            lines.append(
+                "\nWould you like me to prepare a preview of the recommended fixes or explain the manual items?"
+            )
+        msg = "\n".join(lines)
+
+    return {
+        "tool": "get_financial_health_summary",
+        "kind": "financial_health_summary",
+        "counts": {
+            "open": len(items),
+            "auto_fixable": len(auto_fixable),
+            "manual_review": len(manual_review),
+            "applied": applied_count,
+            "dismissed": dismissed_count,
+        },
+        "groups": list(grouped.values()),
+        "findings": preview_items,
+        "context_refs": {
+            "listed_finding_ids": [str(f.id) for f in items],
+            "skipped_finding_ids": [str(f.id) for f in manual_review],
+        },
+        "follow_up_suggestions": (
+            [
+                "Apply all recommended changes.",
+                "What issues did you find?",
+                "Explain why some items need manual review.",
+            ]
+            if auto_fixable
+            else (["What issues did you find?", "Show my expenses for this month."] if items else ["Show my expenses for this month."])
+        ),
+        "message": msg,
+    }
+
+
+def tool_list_open_audit_findings(db: Session, *, args: dict[str, Any]) -> dict[str, Any]:
+    limit = min(max(int(args.get("limit") or 15), 1), 50)
+    items, acct_map, txn_map = _load_open_findings(
+        db,
+        account_name=args.get("account_name"),
+        finding_type=args.get("finding_type"),
+        severity=args.get("severity"),
+        auto_fixable_only=bool(args.get("auto_fixable_only", False)),
+    )
+    shown = [
+        _finding_summary_dict(f, index=i + 1, acct_map=acct_map, txn_map=txn_map)
+        for i, f in enumerate(items[:limit])
+    ]
+    auto_cnt = sum(1 for f in items if _is_auto_fixable(f))
+    manual_cnt = len(items) - auto_cnt
+
+    if not items:
+        msg = "There are no open Financial Health issues matching your request."
+    else:
+        lines = [
+            f"### Open Financial Health Issues ({len(items)} total)\n",
+            f"**{auto_cnt}** can be safely auto-fixed, and **{manual_cnt}** require manual review.\n",
+        ]
+        for s in shown[:8]:
+            badge = "Auto-fixable" if s["can_auto_fix"] else "Manual check"
+            amt = f"Rs. {s['transaction']['amount']}" if s.get("transaction") else "—"
+            desc = s["transaction"]["description"] if s.get("transaction") else s["title"]
+            lines.append(f"{s['index']}. **{s['human_type']}** ({badge}) — {desc} ({amt})")
+        if len(items) > 8:
+            lines.append(f"\n_Showing top {len(shown)} items below. You can ask to fix specific items (e.g. \"fix the first three\") or apply all recommended changes._")
+        msg = "\n".join(lines)
+
+    return {
+        "tool": "list_open_audit_findings",
+        "kind": "audit_finding_list",
+        "total_count": len(items),
+        "auto_fixable_count": auto_cnt,
+        "manual_review_count": manual_cnt,
+        "findings": shown,
+        "context_refs": {
+            "listed_finding_ids": [str(f.id) for f in items],
+            "skipped_finding_ids": [str(f.id) for f in items if not _is_auto_fixable(f)],
+        },
+        "follow_up_suggestions": (
+            ["Apply all recommended changes.", "Fix the first three.", "Why didn't you fix the others?"]
+            if auto_cnt
+            else ["Explain the first issue."]
+        ),
+        "message": msg,
+    }
+
+
+def tool_get_audit_finding_details(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    context_refs: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    finding = _resolve_finding_from_args(db, args, context_refs=context_refs)
+    if not finding:
+        return {
+            "tool": "get_audit_finding_details",
+            "kind": "no_changes",
+            "message": "I couldn't identify which Financial Health issue you meant. Would you like me to list your open issues first?",
+        }
+    acct_map = _account_map(db)
+    txn_ids = [tid for tid in (finding.transaction_id, finding.related_transaction_id) if tid]
+    for cid in (finding.proposed_patch or {}).get("candidate_ids") or []:
+        try:
+            txn_ids.append(uuid.UUID(str(cid)))
+        except ValueError:
+            pass
+    txn_map = (
+        {t.id: t for t in db.query(Transaction).filter(Transaction.id.in_(txn_ids)).all()}
+        if txn_ids
+        else {}
+    )
+    summary = _finding_summary_dict(finding, index=int(args.get("ordinal_index") or 1), acct_map=acct_map, txn_map=txn_map)
+    candidates = [
+        audit_service.summarize_transaction_for_ui(txn_map[uuid.UUID(str(cid))], acct_map)
+        for cid in ((finding.proposed_patch or {}).get("candidate_ids") or [])
+        if str(cid) and uuid.UUID(str(cid)) in txn_map
+    ]
+    candidates = [c for c in candidates if c is not None]
+
+    txn_desc = summary["transaction"]["description"] if summary.get("transaction") else finding.title
+    msg_lines = [
+        f"### {summary['human_type']}",
+        f"- **Affected transaction:** {txn_desc}",
+        f"- **Severity:** {finding.severity.title()} · **Auto-fixable:** {'Yes (reversible)' if summary['can_auto_fix'] else 'No (manual check required)'}",
+        f"- **Details:** {finding.explanation}",
+    ]
+    if not summary["can_auto_fix"] and summary["manual_reason"]:
+        msg_lines.append(f"- **Why manual review is required:** {summary['manual_reason']}")
+
+    return {
+        "tool": "get_audit_finding_details",
+        "kind": "audit_finding_detail",
+        "finding": summary,
+        "candidate_transactions": candidates,
+        "follow_up_suggestions": (
+            [f"Preview fix for this issue", "Apply all recommended changes."]
+            if summary["can_auto_fix"]
+            else ["Show open Financial Health issues."]
+        ),
+        "message": "\n".join(msg_lines),
+    }
+
+
+def tool_explain_audit_finding(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    context_refs: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    explain_skipped = bool(args.get("explain_skipped", False)) or bool(args.get("explain_manual_only", False))
+    skipped_ids = (context_refs or {}).get("skipped_finding_ids") or []
+
+    if explain_skipped or (not args.get("finding_id") and not args.get("ordinal_index")):
+        if skipped_ids:
+            uuids = [uuid.UUID(str(x)) for x in skipped_ids]
+            findings = db.query(AuditFinding).filter(AuditFinding.id.in_(uuids)).all()
+        else:
+            all_items, _, _ = _load_open_findings(db)
+            findings = [f for f in all_items if not _is_auto_fixable(f)]
+
+        if not findings:
+            return {
+                "tool": "explain_audit_finding",
+                "kind": "explanation",
+                "message": "There are no remaining manual-only or skipped issues right now.",
+            }
+
+        lines = [
+            f"### Why {len(findings)} Item{'s Were' if len(findings) != 1 else ' Was'} Not Auto-Fixed\n",
+            "FinTrack refuses to guess when a change could corrupt your balances or merge the wrong transaction:\n",
+        ]
+        for idx, f in enumerate(findings[:10], start=1):
+            lines.append(f"{idx}. **{_human_finding_label(f.finding_type)}** — {f.title}\n   - {_explain_why_manual(f)}")
+        return {
+            "tool": "explain_audit_finding",
+            "kind": "explanation",
+            "findings_count": len(findings),
+            "follow_up_suggestions": ["What issues did you find?", "Show my Financial Health summary."],
+            "message": "\n".join(lines),
+        }
+
+    return tool_get_audit_finding_details(db, args=args, context_refs=context_refs)
+
+
+def tool_preview_audit_correction(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    conversation_id: uuid.UUID,
+    actor_user_id: str,
+    context_refs: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    finding = _resolve_finding_from_args(db, args, context_refs=context_refs)
+    if not finding:
+        return {
+            "tool": "preview_audit_correction",
+            "kind": "no_changes",
+            "message": "I couldn't find that specific Financial Health issue. Ask me to list open issues first so we can select the right one.",
+        }
+    if not _is_auto_fixable(finding):
+        return {
+            "tool": "preview_audit_correction",
+            "kind": "explanation",
+            "message": f"**{_human_finding_label(finding.finding_type)}** cannot be safely auto-applied:\n\n- {_explain_why_manual(finding)}",
+        }
+
+    prev = audit_service.preview_finding(db, finding.id)
     preview_snap = {
-        "summary_title": f"Undo correction: {title}",
-        "before_transactions": before_ui,
-        "after_transactions": after_ui,
-        "deleted_transaction_ids": [],
-        "human_impacts": human_impacts,
+        "summary_title": f"Fix {_human_finding_label(finding.finding_type)}: {finding.title}",
+        "before_transactions": prev["before_transactions"],
+        "after_transactions": prev["after_transactions"],
+        "deleted_transaction_ids": prev["deleted_transaction_ids"],
+        "human_impacts": prev["human_impacts"],
     }
     pending = _create_pending_action(
         db,
         conversation_id=conversation_id,
         actor_user_id=actor_user_id,
-        action_type="UNDO_REVISION",
-        target_ids=[str(rev.id)],
-        params={"revision_id": str(rev.id)},
+        action_type="APPLY_RECONCILIATION",
+        target_ids=[str(finding.id)],
+        params={"finding_ids": [str(finding.id)]},
         preview_snapshot=preview_snap,
     )
     return {
-        "tool": "preview_undo_last_correction",
+        "tool": "preview_audit_correction",
+        "kind": "write_preview",
+        "pending_action_id": str(pending.id),
+        "action_type": "APPLY_RECONCILIATION",
+        "title": preview_snap["summary_title"],
+        "before_transactions": prev["before_transactions"][:25],
+        "after_transactions": prev["after_transactions"][:25],
+        "deleted_transaction_ids": prev["deleted_transaction_ids"],
+        "human_impacts": prev["human_impacts"],
+        "total_affected": 1,
+        "message": f"I prepared a preview for **{_human_finding_label(finding.finding_type)}**. Review the impact below and confirm when ready.",
+    }
+
+
+def tool_preview_bulk_audit_corrections(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    conversation_id: uuid.UUID,
+    actor_user_id: str,
+    context_refs: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    all_open, acct_map, txn_map = _load_open_findings(
+        db,
+        account_name=args.get("account_name"),
+        finding_type=args.get("finding_type"),
+    )
+    if not all_open:
+        return {
+            "tool": "preview_bulk_audit_corrections",
+            "kind": "no_changes",
+            "message": "Your Financial Health checklist has **0 open issues** right now — nothing needs fixing.",
+        }
+
+    # Resolve target candidate list: explicit IDs, ordinal indices, first_n count, or all recommended
+    open_by_id = {str(f.id): f for f in all_open}
+    requested_findings: list[AuditFinding] = []
+    explicit_ids = args.get("finding_ids") or []
+    indices = args.get("indices") or []
+    count_limit = args.get("count")
+    listed_ids = (context_refs or {}).get("listed_finding_ids") or []
+
+    if explicit_ids:
+        for fid in explicit_ids:
+            if str(fid) in open_by_id:
+                requested_findings.append(open_by_id[str(fid)])
+    elif indices:
+        source_pool = [open_by_id[str(fid)] for fid in listed_ids if str(fid) in open_by_id] or all_open
+        for idx_1 in indices:
+            pos = int(idx_1) - 1
+            if 0 <= pos < len(source_pool):
+                requested_findings.append(source_pool[pos])
+    elif count_limit is not None:
+        n = max(1, int(count_limit))
+        fixable_pool = [
+            open_by_id[str(fid)]
+            for fid in listed_ids
+            if str(fid) in open_by_id and _is_auto_fixable(open_by_id[str(fid)])
+        ] or [f for f in all_open if _is_auto_fixable(f)]
+        requested_findings = fixable_pool[:n]
+    else:
+        requested_findings = all_open
+
+    # Separate valid auto-fixable findings from manual-review and conflicting patches
+    eligible_ids: list[uuid.UUID] = []
+    manual_skipped: list[AuditFinding] = []
+    conflict_skipped: list[AuditFinding] = []
+    claimed_txns: set[uuid.UUID] = set()
+
+    for f in requested_findings:
+        if not _is_auto_fixable(f):
+            manual_skipped.append(f)
+            continue
+
+        touched: set[uuid.UUID] = set()
+        if f.transaction_id:
+            touched.add(f.transaction_id)
+        if f.related_transaction_id:
+            touched.add(f.related_transaction_id)
+        patch = f.proposed_patch or {}
+        for k in ("consolidate_gmail_id", "remove_duplicate_id", "surviving_transaction_id", "debit_transaction_id", "credit_transaction_id"):
+            if patch.get(k):
+                try:
+                    touched.add(uuid.UUID(str(patch[k])))
+                except ValueError:
+                    pass
+
+        if touched & claimed_txns:
+            conflict_skipped.append(f)
+            continue
+        claimed_txns.update(touched)
+        eligible_ids.append(f.id)
+
+    # Also capture any remaining open manual-only items outside the requested slice for "why didn't you fix the others?"
+    all_skipped_ids = [str(f.id) for f in all_open if f.id not in eligible_ids]
+
+    if not eligible_ids:
+        lines = [
+            f"I checked **{len(all_open)} open Financial Health issue(s)**, and none can be safely auto-applied right now:\n"
+        ]
+        for f in manual_skipped[:6]:
+            lines.append(f"- **{_human_finding_label(f.finding_type)}**: {_explain_why_manual(f)}")
+        return {
+            "tool": "preview_bulk_audit_corrections",
+            "kind": "explanation",
+            "context_refs": {
+                "listed_finding_ids": [str(f.id) for f in all_open],
+                "skipped_finding_ids": all_skipped_ids,
+            },
+            "follow_up_suggestions": ["What issues did you find?", "Show my Financial Health summary."],
+            "message": "\n".join(lines),
+        }
+
+    bp = audit_service.bulk_preview_findings(db, eligible_ids)
+    valid_ids = bp["finding_ids"]
+    if not valid_ids:
+        return {
+            "tool": "preview_bulk_audit_corrections",
+            "kind": "explanation",
+            "context_refs": {
+                "listed_finding_ids": [str(f.id) for f in all_open],
+                "skipped_finding_ids": all_skipped_ids,
+            },
+            "message": "The matching checklist items require manual investigation before they can be modified.",
+        }
+
+    preview_snap = {
+        "summary_title": f"Apply {len(valid_ids)} Financial Health correction(s)",
+        "before_transactions": bp["before_transactions"],
+        "after_transactions": bp["after_transactions"],
+        "deleted_transaction_ids": bp["deleted_transaction_ids"],
+        "human_impacts": bp["human_impacts"],
+    }
+    pending = _create_pending_action(
+        db,
+        conversation_id=conversation_id,
+        actor_user_id=actor_user_id,
+        action_type="APPLY_RECONCILIATION",
+        target_ids=valid_ids,
+        params={"finding_ids": valid_ids},
+        preview_snapshot=preview_snap,
+    )
+
+    msg_lines = [
+        f"### Recommended Financial Health Corrections ({len(valid_ids)} Ready)\n",
+        f"I reviewed your **Financial Health Checklist** ({len(all_open)} open issue(s) found) and prepared a validated preview for **{len(valid_ids)} safe correction(s)**:\n",
+    ]
+    for line in bp["human_impacts"]:
+        msg_lines.append(f"- {line}")
+
+    other_count = len(manual_skipped) + len(conflict_skipped) + len(bp.get("skipped") or [])
+    if other_count > 0:
+        msg_lines.append(
+            f"\n**{other_count} other issue(s)** were intentionally left out because they require manual verification or touch the same transaction as an earlier fix. Confirm below to apply these {len(valid_ids)} changes."
+        )
+    else:
+        msg_lines.append("\nAll open issues are covered. Review the affected records below and confirm to apply.")
+
+    return {
+        "tool": "preview_bulk_audit_corrections",
+        "kind": "write_preview",
+        "pending_action_id": str(pending.id),
+        "action_type": "APPLY_RECONCILIATION",
+        "title": preview_snap["summary_title"],
+        "before_transactions": bp["before_transactions"][:25],
+        "after_transactions": bp["after_transactions"][:25],
+        "deleted_transaction_ids": bp["deleted_transaction_ids"],
+        "human_impacts": bp["human_impacts"],
+        "total_affected": len(valid_ids),
+        "skipped": bp.get("skipped", []),
+        "context_refs": {
+            "listed_finding_ids": [str(f.id) for f in all_open],
+            "skipped_finding_ids": all_skipped_ids,
+        },
+        "follow_up_suggestions": (
+            ["Why didn't you fix the others?"] if other_count > 0 else []
+        ),
+        "message": "\n".join(msg_lines),
+    }
+
+
+def tool_get_correction_history(
+    db: Session, *, args: dict[str, Any], actor_user_id: str
+) -> dict[str, Any]:
+    limit = min(max(int(args.get("limit") or 10), 1), 30)
+    q = db.query(AuditRevision)
+    if actor_user_id != "local-development-user":
+        q = q.filter(AuditRevision.applied_by == actor_user_id)
+    revs = q.order_by(AuditRevision.applied_at.desc()).limit(limit).all()
+
+    if not revs:
+        return {
+            "tool": "get_correction_history",
+            "kind": "correction_history",
+            "revisions": [],
+            "message": "No corrections have been applied yet.",
+        }
+
+    items: list[dict[str, Any]] = []
+    lines = ["### Recent Correction History\n"]
+    for i, r in enumerate(revs, start=1):
+        title = (r.before_snapshot or {}).get("summary_title") or r.action_type.replace("_", " ").title()
+        status_label = "Applied" if r.status == "APPLIED" else "Undone"
+        lines.append(f"{i}. **{title}** — *{status_label}* ({r.applied_at.strftime('%b %d, %H:%M') if r.applied_at else ''})")
+        items.append({
+            "index": i,
+            "revision_id": str(r.id),
+            "title": title,
+            "action_type": r.action_type,
+            "status": r.status,
+            "applied_at": r.applied_at.isoformat() if r.applied_at else None,
+        })
+
+    return {
+        "tool": "get_correction_history",
+        "kind": "correction_history",
+        "revisions": items,
+        "context_refs": {
+            "last_revision_ids": [str(r.id) for r in revs if r.status == "APPLIED"][:1],
+        },
+        "follow_up_suggestions": (
+            ["Undo the changes."] if any(r.status == "APPLIED" for r in revs) else []
+        ),
+        "message": "\n".join(lines),
+    }
+
+
+def tool_preview_rollback(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    conversation_id: uuid.UUID,
+    actor_user_id: str,
+    context_refs: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    q = db.query(AuditRevision).filter(AuditRevision.status == "APPLIED")
+    if actor_user_id != "local-development-user":
+        q = q.filter(AuditRevision.applied_by == actor_user_id)
+
+    target_revs: list[AuditRevision] = []
+    rev_id_raw = args.get("revision_id")
+    ctx_rev_ids = (context_refs or {}).get("last_revision_ids") or []
+
+    if rev_id_raw:
+        rev = q.filter(AuditRevision.id == uuid.UUID(str(rev_id_raw))).first()
+        if rev:
+            target_revs = [rev]
+    elif ctx_rev_ids and not args.get("latest_only"):
+        uuids = [uuid.UUID(str(rid)) for rid in ctx_rev_ids]
+        found = q.filter(AuditRevision.id.in_(uuids)).all()
+        by_id = {str(r.id): r for r in found}
+        target_revs = [by_id[str(rid)] for rid in reversed(ctx_rev_ids) if str(rid) in by_id]
+
+    if not target_revs:
+        latest = q.order_by(AuditRevision.applied_at.desc()).first()
+        if latest:
+            target_revs = [latest]
+
+    if not target_revs:
+        return {
+            "tool": "preview_rollback",
+            "kind": "no_changes",
+            "message": "There are no applied corrections available to undo.",
+        }
+
+    acct_map = _account_map(db)
+    before_ui: list[dict[str, Any]] = []
+    after_ui: list[dict[str, Any]] = []
+    titles: list[str] = []
+    for rev in target_revs:
+        b_raw = (rev.before_snapshot or {}).get("transactions") or []
+        a_raw = (rev.after_snapshot or {}).get("transactions") or []
+        before_ui.extend(audit_service._enrich_serialized_txns(a_raw, acct_map))
+        after_ui.extend(audit_service._enrich_serialized_txns(b_raw, acct_map))
+        titles.append((rev.before_snapshot or {}).get("summary_title") or rev.action_type.replace("_", " ").title())
+
+    summary_title = (
+        f"Undo {len(target_revs)} recent correction(s)"
+        if len(target_revs) > 1
+        else f"Undo correction: {titles[0]}"
+    )
+    human_impacts = [
+        f"Restores {len(after_ui)} transaction record(s) across {len(target_revs)} correction(s) to their exact prior state",
+        "Marks the revision(s) as Undone in Change History",
+    ]
+    preview_snap = {
+        "summary_title": summary_title,
+        "before_transactions": before_ui,
+        "after_transactions": after_ui,
+        "deleted_transaction_ids": [],
+        "human_impacts": human_impacts,
+    }
+    rev_id_strs = [str(r.id) for r in target_revs]
+    pending = _create_pending_action(
+        db,
+        conversation_id=conversation_id,
+        actor_user_id=actor_user_id,
+        action_type="UNDO_REVISION",
+        target_ids=rev_id_strs,
+        params={"revision_id": rev_id_strs[0], "revision_ids": rev_id_strs},
+        preview_snapshot=preview_snap,
+    )
+    return {
+        "tool": "preview_rollback",
         "kind": "write_preview",
         "pending_action_id": str(pending.id),
         "action_type": "UNDO_REVISION",
-        "title": f"Preview: Undo \"{title}\"",
+        "title": f"Preview: {summary_title}",
         "before_transactions": before_ui[:25],
         "after_transactions": after_ui[:25],
         "deleted_transaction_ids": [],
         "human_impacts": human_impacts,
         "total_affected": len(after_ui),
-        "message": f"Ready to undo \"{title}\". Confirm below to restore the previous transaction state.",
+        "message": f"Ready to undo **{len(target_revs)} correction(s)**. Confirm below to restore your previous transaction state.",
     }
 
 
@@ -1431,23 +2123,45 @@ def execute_confirmed_action(
 
     elif action_type in ("MERGE_DUPLICATES", "APPLY_RECONCILIATION"):
         fids = [uuid.UUID(str(i)) for i in pending.target_ids]
-        res = audit_service.bulk_approve_findings(db, fids, applied_by=actor_user_id)
+        open_matches = (
+            db.query(AuditFinding)
+            .filter(AuditFinding.id.in_(fids), AuditFinding.status.in_(("OPEN", "PREVIEWED")))
+            .all()
+        )
+        if not open_matches:
+            pending.status = "EXPIRED"
+            db.commit()
+            raise ValueError("These Financial Health findings were already resolved or changed. Please scan again.")
+        res = audit_service.bulk_approve_findings(
+            db, [f.id for f in open_matches], applied_by=actor_user_id
+        )
         revision_ids = list(res["revision_ids"])
         if revision_ids:
             pending.executed_revision_id = uuid.UUID(revision_ids[0])
         summary_msg = (
-            f"Applied {res['applied_count']} validated correction{'s' if res['applied_count'] != 1 else ''}."
+            f"Applied **{res['applied_count']}** validated Financial Health correction{'s' if res['applied_count'] != 1 else ''}."
+            + (
+                f" ({len(res['skipped'])} item(s) could not be safely applied and remained open.)"
+                if res.get("skipped")
+                else ""
+            )
         )
 
     elif action_type == "UNDO_REVISION":
-        rev_id = uuid.UUID(str(params["revision_id"]))
-        existing_rev = db.query(AuditRevision).filter(AuditRevision.id == rev_id).first()
-        if not existing_rev or (actor_user_id != "local-development-user" and existing_rev.applied_by != actor_user_id):
-            raise PermissionError("Correction not found for the current user.")
-        rb = audit_service.rollback_revision(db, rev_id)
-        revision_ids = [str(rb.id)]
-        pending.executed_revision_id = rb.id
-        summary_msg = "Correction undone. Previous transaction state has been restored."
+        rev_ids_raw = params.get("revision_ids") or ([params["revision_id"]] if params.get("revision_id") else [])
+        for rid_s in rev_ids_raw:
+            rev_id = uuid.UUID(str(rid_s))
+            existing_rev = db.query(AuditRevision).filter(AuditRevision.id == rev_id).first()
+            if not existing_rev or (actor_user_id != "local-development-user" and existing_rev.applied_by != actor_user_id):
+                raise PermissionError("Correction not found for the current user.")
+            if existing_rev.status == "APPLIED":
+                rb = audit_service.rollback_revision(db, rev_id)
+                revision_ids.append(str(rb.id))
+        if revision_ids:
+            pending.executed_revision_id = uuid.UUID(revision_ids[0])
+        summary_msg = (
+            f"Undid **{len(revision_ids)}** correction{'s' if len(revision_ids) != 1 else ''}. Previous transaction values have been restored."
+        )
 
     else:
         raise ValueError(f"Unsupported pending action type: {action_type}")
@@ -1472,6 +2186,7 @@ def dispatch_tool(
     args: dict[str, Any],
     conversation_id: uuid.UUID,
     actor_user_id: str,
+    context_refs: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Validate tool name, strip untrusted user_id args, and execute the controlled tool."""
     if tool_name not in ALLOWED_TOOL_NAMES:
@@ -1515,11 +2230,33 @@ def dispatch_tool(
             db, args=safe_args, conversation_id=conversation_id, actor_user_id=actor_user_id
         )
     if tool_name == "preview_reconciliation":
-        return tool_preview_reconciliation(
-            db, args=safe_args, conversation_id=conversation_id, actor_user_id=actor_user_id
+        return tool_preview_bulk_audit_corrections(
+            db, args=safe_args, conversation_id=conversation_id, actor_user_id=actor_user_id, context_refs=context_refs
         )
     if tool_name == "preview_undo_last_correction":
-        return tool_preview_undo_last_correction(
-            db, args=safe_args, conversation_id=conversation_id, actor_user_id=actor_user_id
+        return tool_preview_rollback(
+            db, args=safe_args, conversation_id=conversation_id, actor_user_id=actor_user_id, context_refs=context_refs
+        )
+    if tool_name == "get_financial_health_summary":
+        return tool_get_financial_health_summary(db, args=safe_args)
+    if tool_name == "list_open_audit_findings":
+        return tool_list_open_audit_findings(db, args=safe_args)
+    if tool_name == "get_audit_finding_details":
+        return tool_get_audit_finding_details(db, args=safe_args, context_refs=context_refs)
+    if tool_name == "explain_audit_finding":
+        return tool_explain_audit_finding(db, args=safe_args, context_refs=context_refs)
+    if tool_name == "preview_audit_correction":
+        return tool_preview_audit_correction(
+            db, args=safe_args, conversation_id=conversation_id, actor_user_id=actor_user_id, context_refs=context_refs
+        )
+    if tool_name == "preview_bulk_audit_corrections":
+        return tool_preview_bulk_audit_corrections(
+            db, args=safe_args, conversation_id=conversation_id, actor_user_id=actor_user_id, context_refs=context_refs
+        )
+    if tool_name == "get_correction_history":
+        return tool_get_correction_history(db, args=safe_args, actor_user_id=actor_user_id)
+    if tool_name == "preview_rollback":
+        return tool_preview_rollback(
+            db, args=safe_args, conversation_id=conversation_id, actor_user_id=actor_user_id, context_refs=context_refs
         )
     raise ValueError(f"Unhandled tool: {tool_name}")

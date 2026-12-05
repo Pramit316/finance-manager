@@ -25,6 +25,9 @@ import { apiGet, apiPatch, apiPost } from '../lib/api';
 interface AiStatus {
   gemini: {
     configured: boolean;
+    connected?: boolean;
+    connection_state?: 'connected' | 'configured' | 'unavailable' | 'not_configured';
+    unavailable_reason?: string | null;
     model: string;
     tier: string;
     tier_reason: string;
@@ -1518,7 +1521,13 @@ export function Audit() {
             AI & Connection Settings
           </span>
           <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-            {aiStatus?.gemini.configured ? 'AI assistant configured (optional)' : 'Deterministic mode active'}
+            {aiStatus?.gemini.connection_state === 'connected'
+              ? 'Gemini connected'
+              : aiStatus?.gemini.connection_state === 'unavailable'
+                ? 'Gemini unavailable (built-in assistant active)'
+                : aiStatus?.gemini.configured
+                  ? 'Gemini configured (optional)'
+                  : 'Deterministic mode active'}
             {aiSettingsOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
           </span>
         </button>
@@ -1531,8 +1540,24 @@ export function Audit() {
 
             {aiStatus && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.82rem' }}>
-                <span className="source-badge">
-                  Gemini: {aiStatus.gemini.configured ? `Configured (${aiStatus.gemini.model})` : 'Not configured'}
+                <span
+                  className="source-badge"
+                  style={
+                    aiStatus.gemini.connection_state === 'connected'
+                      ? { color: '#34d399', borderColor: 'rgba(16,185,129,0.35)' }
+                      : aiStatus.gemini.connection_state === 'unavailable'
+                        ? { color: '#fbbf24', borderColor: 'rgba(245,158,11,0.35)' }
+                        : undefined
+                  }
+                >
+                  Gemini:{' '}
+                  {aiStatus.gemini.connection_state === 'connected'
+                    ? `Connected (${aiStatus.gemini.model})`
+                    : aiStatus.gemini.connection_state === 'unavailable'
+                      ? `Unavailable (${aiStatus.gemini.unavailable_reason || aiStatus.gemini.model})`
+                      : aiStatus.gemini.configured
+                        ? `Configured (${aiStatus.gemini.model})`
+                        : 'Not configured'}
                 </span>
                 <span className="source-badge">
                   Local Ollama: {aiStatus.ollama.configured ? aiStatus.ollama.model || 'Configured' : 'Not configured'}

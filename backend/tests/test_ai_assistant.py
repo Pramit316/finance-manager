@@ -234,7 +234,7 @@ def test_gemini_function_calling_never_receives_db_results_and_handles_quota_reg
                 assert q_res.status_code == 200
                 q_meta = q_res.json()["assistant_message"]["metadata"]
                 assert q_meta["interpreter_mode"] == "local_fallback_quota"
-                assert "Quota" in q_meta["notice"]
+                assert "quota" in q_meta["notice"].lower()
                 assert q_meta["result"]["total_spending"] == "3250.00"  # 1250 + 750 + 1250 (excludes 5000 transfer)
 
         with (
@@ -406,5 +406,233 @@ def test_assistant_enforces_user_ownership_and_rejects_unpermitted_tools():
                 assert client.post(f"/api/ai/assistant/actions/{pending_id}/confirm").status_code == 403
                 assert client.get("/api/ai/assistant/conversations").json()["conversations"] == []
     finally:
+        db.close()
+        app.dependency_overrides.clear()
+
+
+def test_financial_health_conversation_flow_and_non_retryable_region_cache():
+    """Verify audit checklist routing, multi-turn references, greetings, clarifications, and region caching."""
+    from app.services import gemini_service
+
+    gemini_service.reset_runtime_state()
+    SessionLocal = _setup_test_db()
+    db = SessionLocal()
+    try:
+        nabil, _, _, _, _, _ = _seed_sample_data(db)
+        # Add 3 more auto-fixable UNKNOWN/duplicate/type-mismatch rows so "fix the first three" has >= 3 items
+        today = date.today()
+        imp = db.query(StatementImport).first()
+        extra_rows = [
+            Transaction(
+                account_id=nabil.id,
+                statement_import_id=imp.id,
+                source=StatementSource.NABIL,
+                transaction_date=today,
+                description_raw="UNKNOWN ROW 2",
+                amount=Decimal("-200.00"),
+                debit_amount=Decimal("200.00"),
+                currency="NPR",
+                balance_after=Decimal("12800.00"),
+                source_row_number=5,
+                transaction_hash="extra-u1",
+                transaction_kind=TransactionKind.UNKNOWN,
+            ),
+            Transaction(
+                account_id=nabil.id,
+                statement_import_id=imp.id,
+                source=StatementSource.NABIL,
+                transaction_date=today,
+                description_raw="UNKNOWN ROW 3",
+                amount=Decimal("-300.00"),
+                debit_amount=Decimal("300.00"),
+                currency="NPR",
+                balance_after=Decimal("12500.00"),
+                source_row_number=6,
+                transaction_hash="extra-u2",
+                transaction_kind=TransactionKind.UNKNOWN,
+            ),
+            # Ambiguous zero-amount row requiring manual review
+            Transaction(
+                account_id=nabil.id,
+                statement_import_id=imp.id,
+                source=StatementSource.NABIL,
+                transaction_date=today,
+                description_raw="UNRECOVERABLE ZERO ROW",
+                amount=Decimal("0.00"),
+                currency="NPR",
+                balance_after=Decimal("12500.00"),
+                source_row_number=7,
+                transaction_hash="extra-z1",
+                transaction_kind=TransactionKind.UNKNOWN,
+            ),
+        ]
+        db.add_all(extra_rows)
+        db.commit()
+
+        # Part A: Gemini unavailable (local deterministic fallback)
+        with (
+            patch.object(settings, "SUPABASE_URL", ""),
+            patch.object(settings, "SUPABASE_JWKS_URL", ""),
+            patch.object(settings, "SUPABASE_JWT_SECRET", ""),
+            patch.object(settings, "GEMINI_API_KEY", settings.GEMINI_API_KEY.__class__("")),
+        ):
+            with TestClient(app) as client:
+                # 1. Greeting ("Hi.") -> conversational greeting, NEVER search_transactions
+                hi_res = client.post("/api/ai/assistant/chat", json={"message": "Hi."}).json()
+                conv_id = hi_res["conversation_id"]
+                assert hi_res["assistant_message"]["metadata"]["tool_name"] is None
+                assert "FinTrack" in hi_res["assistant_message"]["content"]
+
+                # 2. Exact bug report phrasing -> must route to preview_bulk_audit_corrections, NEVER search_transactions
+                bug_res = client.post(
+                    "/api/ai/assistant/chat",
+                    json={
+                        "message": "All the transactions in the financial check list, can you apply the recommended changes?",
+                        "conversation_id": conv_id,
+                    },
+                ).json()
+                bug_meta = bug_res["assistant_message"]["metadata"]
+                assert bug_meta["tool_name"] == "preview_bulk_audit_corrections"
+                assert bug_meta["result"]["kind"] == "write_preview"
+
+                # 3. "Apply all recommended changes in my financial checklist."
+                rec_res = client.post(
+                    "/api/ai/assistant/chat",
+                    json={"message": "Apply all recommended changes in my financial checklist.", "conversation_id": conv_id},
+                ).json()
+                assert rec_res["assistant_message"]["metadata"]["tool_name"] == "preview_bulk_audit_corrections"
+                assert rec_res["assistant_message"]["metadata"]["result"]["kind"] == "write_preview"
+
+                # 4. "What issues did you find?" -> list_open_audit_findings
+                list_res = client.post(
+                    "/api/ai/assistant/chat",
+                    json={"message": "What issues did you find?", "conversation_id": conv_id},
+                ).json()
+                list_meta = list_res["assistant_message"]["metadata"]
+                assert list_meta["tool_name"] == "list_open_audit_findings"
+                assert list_meta["result"]["total_count"] >= 4
+
+                # 5. "Fix the first three." -> previews at most 3 items, confirms, leaves manual/rest untouched
+                first3_res = client.post(
+                    "/api/ai/assistant/chat",
+                    json={"message": "Fix the first three.", "conversation_id": conv_id},
+                ).json()
+                f3_meta = first3_res["assistant_message"]["metadata"]
+                assert f3_meta["tool_name"] == "preview_bulk_audit_corrections"
+                assert f3_meta["result"]["total_affected"] == 3
+                p3_id = f3_meta["pending_action_id"]
+                conf3 = client.post(f"/api/ai/assistant/actions/{p3_id}/confirm")
+                assert conf3.status_code == 200
+                assert len(conf3.json()["revision_ids"]) == 3
+
+                # 6. "Why didn't you fix the others?" -> explain_audit_finding(explain_skipped=True)
+                why_res = client.post(
+                    "/api/ai/assistant/chat",
+                    json={"message": "Why didn't you fix the others?", "conversation_id": conv_id},
+                ).json()
+                assert why_res["assistant_message"]["metadata"]["tool_name"] == "explain_audit_finding"
+                assert "not auto-fixed" in why_res["assistant_message"]["content"].lower()
+
+                # 7. "Undo the changes." -> rolls back ALL 3 revisions from that batch!
+                undo_prev = client.post(
+                    "/api/ai/assistant/chat",
+                    json={"message": "Undo the changes.", "conversation_id": conv_id},
+                ).json()
+                assert undo_prev["assistant_message"]["metadata"]["tool_name"] == "preview_rollback"
+                u_pid = undo_prev["assistant_message"]["metadata"]["pending_action_id"]
+                u_conf = client.post(f"/api/ai/assistant/actions/{u_pid}/confirm")
+                assert u_conf.status_code == 200
+                assert len(u_conf.json()["revision_ids"]) == 3
+
+                # 8. "Delete unknown transactions with zero amounts."
+                del_res = client.post(
+                    "/api/ai/assistant/chat",
+                    json={"message": "Delete unknown transactions with zero amounts.", "conversation_id": conv_id},
+                ).json()
+                assert del_res["assistant_message"]["metadata"]["tool_name"] == "preview_delete_transactions"
+                assert del_res["assistant_message"]["metadata"]["result"]["total_affected"] >= 1
+
+                # 9. Ambiguous / unsupported request -> asks for clarification, NEVER search_transactions
+                unk_res = client.post(
+                    "/api/ai/assistant/chat",
+                    json={"message": "Book me a flight to Pokhara tomorrow.", "conversation_id": conv_id},
+                ).json()
+                assert unk_res["assistant_message"]["metadata"]["tool_name"] is None
+                assert "rephrase" in unk_res["assistant_message"]["content"].lower() or "what i can do" in unk_res["assistant_message"]["content"].lower()
+
+                # 10. Streaming endpoint returns SSE status, delta, and done frames
+                stream_res = client.post(
+                    "/api/ai/assistant/chat/stream",
+                    json={"message": "Show my Financial Health summary.", "conversation_id": conv_id},
+                )
+                assert stream_res.status_code == 200
+                assert "text/event-stream" in stream_res.headers["content-type"]
+                assert '"type": "done"' in stream_res.text
+
+        # Part B: Gemini-enabled + non-retryable regional error circuit breaker
+        gemini_service.reset_runtime_state()
+        call_count = {"n": 0}
+
+        class FakeRegionModels:
+            def generate_content(self, **kwargs):
+                call_count["n"] += 1
+                raise RuntimeError("400 FAILED_PRECONDITION: User location is not supported for the API use.")
+
+        class FakeClient:
+            models = FakeRegionModels()
+
+        with (
+            patch.object(settings, "SUPABASE_URL", ""),
+            patch.object(settings, "SUPABASE_JWKS_URL", ""),
+            patch.object(settings, "SUPABASE_JWT_SECRET", ""),
+            patch.object(settings, "GEMINI_API_KEY", settings.GEMINI_API_KEY.__class__("fake-key")),
+            patch("app.services.gemini_service.GeminiService._require_client", return_value=FakeClient()),
+        ):
+            with TestClient(app) as client:
+                # First call hits fake region error once
+                r1 = client.post("/api/ai/assistant/chat", json={"message": "What issues did you find?"})
+                assert r1.status_code == 200
+                assert call_count["n"] == 1
+                assert r1.json()["assistant_message"]["metadata"]["tool_name"] == "list_open_audit_findings"
+
+                # Second call MUST NOT retry Gemini because regional block is cached
+                r2 = client.post("/api/ai/assistant/chat", json={"message": "Apply all recommended changes in my financial checklist."})
+                assert r2.status_code == 200
+                assert call_count["n"] == 1
+                assert r2.json()["assistant_message"]["metadata"]["tool_name"] == "preview_bulk_audit_corrections"
+
+                # /api/ai/status reports connection_state == "unavailable"
+                st = client.get("/api/ai/status").json()
+                assert st["gemini"]["connection_state"] == "unavailable"
+                assert st["gemini"]["connected"] is False
+
+        # Part C: Gemini-enabled happy path (structured function call to Financial Health)
+        gemini_service.reset_runtime_state()
+        with (
+            patch.object(settings, "SUPABASE_URL", ""),
+            patch.object(settings, "SUPABASE_JWKS_URL", ""),
+            patch.object(settings, "SUPABASE_JWT_SECRET", ""),
+            patch.object(settings, "GEMINI_API_KEY", settings.GEMINI_API_KEY.__class__("fake-key")),
+            patch(
+                "app.services.gemini_service.GeminiService.select_tool_call",
+                return_value=GeminiFunctionCallResult(
+                    provider="gemini",
+                    model="gemini-4-hydrogen",
+                    function_name="preview_bulk_audit_corrections",
+                    arguments={},
+                    text="",
+                    tool_calls=({"name": "preview_bulk_audit_corrections", "arguments": {}},),
+                ),
+            ),
+        ):
+            with TestClient(app) as client:
+                g_res = client.post(
+                    "/api/ai/assistant/chat",
+                    json={"message": "All the transactions in the financial check list, can you apply the recommended changes?"},
+                ).json()
+                assert g_res["assistant_message"]["metadata"]["tool_name"] == "preview_bulk_audit_corrections"
+                assert g_res["assistant_message"]["metadata"]["interpreter_mode"] == "gemini (gemini-4-hydrogen)"
+    finally:
+        gemini_service.reset_runtime_state()
         db.close()
         app.dependency_overrides.clear()
