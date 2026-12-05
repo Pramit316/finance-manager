@@ -292,11 +292,14 @@ export const Dashboard: React.FC = () => {
   };
 
   if (error) {
+    const isLocalBackend = API.includes('localhost') || API.includes('127.0.0.1');
     return (
       <div className="page-container">
         <div className="result-banner error">
           <AlertCircle style={{ marginRight: 8 }} />
-          {error} — is the backend running on port 8000?
+          {error} — {isLocalBackend
+            ? 'is the backend running on port 8000?'
+            : `could not reach backend (${API}). If the server is waking up, please retry in a few seconds.`}
         </div>
       </div>
     );

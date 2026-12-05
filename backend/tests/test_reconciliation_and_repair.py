@@ -759,3 +759,82 @@ def test_concurrent_statement_imports_do_not_create_duplicates():
         assert check_db.query(Transaction).count() == 2
     finally:
         check_db.close()
+
+
+# ── 7. Startup Schema Auto-Migration & CORS 500 Error Headers ────────────────
+
+
+def test_ensure_schema_columns_upgrades_pre_migration_schema():
+    from sqlalchemy import inspect, text
+    from app.database import ensure_schema_columns
+
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, account_number TEXT, "
+            "institution TEXT NOT NULL, account_type TEXT NOT NULL, currency TEXT NOT NULL, "
+            "is_active BOOLEAN NOT NULL, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE statement_imports (id TEXT PRIMARY KEY, source TEXT NOT NULL, account_id TEXT NOT NULL, "
+            "filename TEXT NOT NULL, file_hash TEXT NOT NULL, period_from DATE, period_to DATE, "
+            "opening_balance NUMERIC, closing_balance NUMERIC, currency TEXT, "
+            "rows_read INTEGER NOT NULL DEFAULT 0, rows_parsed INTEGER NOT NULL DEFAULT 0, "
+            "rows_inserted INTEGER NOT NULL DEFAULT 0, duplicate_rows INTEGER NOT NULL DEFAULT 0, "
+            "invalid_rows INTEGER NOT NULL DEFAULT 0, total_debit NUMERIC, total_credit NUMERIC, "
+            "reconciliation_difference NUMERIC, reconciliation_status TEXT NOT NULL, status TEXT NOT NULL, "
+            "error_message TEXT, row_errors JSON, created_at DATETIME NOT NULL, completed_at DATETIME)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE transactions (id TEXT PRIMARY KEY, source TEXT NOT NULL, account_id TEXT NOT NULL, "
+            "statement_import_id TEXT, transaction_date DATE NOT NULL, transaction_timestamp DATETIME, "
+            "description_raw TEXT NOT NULL, description_clean TEXT, amount NUMERIC NOT NULL, "
+            "debit_amount NUMERIC, credit_amount NUMERIC, currency TEXT NOT NULL, balance_after NUMERIC, "
+            "source_reference TEXT, source_row_number INTEGER, transaction_hash TEXT NOT NULL, "
+            "transaction_kind TEXT, merchant TEXT, category TEXT, subcategory TEXT, "
+            "is_internal_transfer BOOLEAN, transfer_group_id TEXT, classification_source TEXT, "
+            "classification_confidence FLOAT, classification_reason TEXT, raw_payload JSON, "
+            "created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
+        ))
+
+    ensure_schema_columns(engine)
+    inspector = inspect(engine)
+    txn_cols = {c["name"] for c in inspector.get_columns("transactions")}
+    imp_cols = {c["name"] for c in inspector.get_columns("statement_imports")}
+    assert "source_provenance" in txn_cols
+    assert "is_manual" in txn_cols
+    assert {"reconciled_rows", "updated_rows", "ambiguous_rows"}.issubset(imp_cols)
+
+    # Running again is idempotent
+    ensure_schema_columns(engine)
+
+    # ORM queries against upgraded tables succeed
+    SessionLocal = sessionmaker(bind=engine)
+    db = SessionLocal()
+    try:
+        assert db.query(Transaction).all() == []
+        assert db.query(StatementImport).all() == []
+    finally:
+        db.close()
+
+
+def test_unhandled_500_includes_cors_headers_for_allowed_origin():
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from app.config import settings
+    from app.main import app
+
+    @app.get("/_test_boom_cors")
+    def _boom():
+        raise RuntimeError("boom")
+
+    with patch.object(settings, "CORS_ORIGINS", "https://fintrack.pramitbhattarai.com.np"):
+        client = TestClient(app, raise_server_exceptions=False)
+        res = client.get(
+            "/_test_boom_cors",
+            headers={"Origin": "https://fintrack.pramitbhattarai.com.np"},
+        )
+        assert res.status_code == 500
+        assert res.headers.get("access-control-allow-origin") == "https://fintrack.pramitbhattarai.com.np"
+        assert "Internal Server Error" in res.json()["detail"]
+

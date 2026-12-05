@@ -17,13 +17,13 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup and shutdown events."""
-    # Ensure all tables exist on startup (idempotent, safe on Supabase and local DB)
+    # Ensure all tables and additive columns exist on startup (idempotent, safe on Supabase and local DB)
     try:
-        from app.database import engine, Base
-        Base.metadata.create_all(bind=engine)
-        logger.info("Database tables initialized successfully.")
+        from app.database import engine, ensure_schema_columns
+        ensure_schema_columns(engine)
+        logger.info("Database schema initialized successfully.")
     except Exception as e:
-        logger.warning("Could not auto-initialize tables on startup: %s", e)
+        logger.warning("Could not auto-initialize schema on startup: %s", e)
     yield
 
 
@@ -45,11 +45,19 @@ app.add_middleware(
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    """Catch unhandled exceptions and return structured JSON error instead of blank 500."""
+    """Catch unhandled exceptions and return structured JSON error with CORS headers."""
     logger.exception("Unhandled error on %s %s: %s", request.method, request.url.path, exc)
+    headers: dict[str, str] = {}
+    origin = request.headers.get("origin")
+    allowed = settings.cors_origins_list
+    if origin and ("*" in allowed or origin in allowed):
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Vary"] = "Origin"
     return JSONResponse(
         status_code=500,
         content={"detail": f"Internal Server Error: {str(exc)}"},
+        headers=headers,
     )
 
 
@@ -73,13 +81,27 @@ def health():
 
 @app.get("/health/db")
 def health_db():
-    """Diagnostic endpoint to verify database connectivity and table presence."""
+    """Diagnostic endpoint to verify database connectivity and required schema columns."""
     try:
         from app.database import engine
-        from sqlalchemy import text
+        from sqlalchemy import inspect, text
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        return {"status": "connected", "database": "healthy"}
+        inspector = inspect(engine)
+        txn_cols = {c["name"] for c in inspector.get_columns("transactions")} if inspector.has_table("transactions") else set()
+        imp_cols = {c["name"] for c in inspector.get_columns("statement_imports")} if inspector.has_table("statement_imports") else set()
+        missing = []
+        if "source_provenance" not in txn_cols:
+            missing.append("transactions.source_provenance")
+        for col in ("reconciled_rows", "updated_rows", "ambiguous_rows"):
+            if col not in imp_cols:
+                missing.append(f"statement_imports.{col}")
+        return {
+            "status": "connected",
+            "database": "healthy",
+            "schema_ready": len(missing) == 0,
+            "missing_columns": missing,
+        }
     except Exception as e:
         return {"status": "error", "error_type": type(e).__name__, "detail": str(e)}
 
