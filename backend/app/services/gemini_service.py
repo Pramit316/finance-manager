@@ -55,6 +55,14 @@ class GeminiRequestError(GeminiServiceError):
     """Raised when the Gemini API request fails. The message is redacted."""
 
 
+class GeminiQuotaError(GeminiRequestError):
+    """Raised when the Gemini free-tier quota or rate limit is exceeded."""
+
+
+class GeminiRegionError(GeminiRequestError):
+    """Raised when the Gemini API is unavailable in the current region."""
+
+
 @dataclass(frozen=True)
 class GeminiModelInfo:
     name: str
@@ -71,6 +79,17 @@ class GeminiTextResult:
     model: str
     text: str
     synthetic: bool
+    prompt_token_count: int | None = None
+    output_token_count: int | None = None
+
+
+@dataclass(frozen=True)
+class GeminiFunctionCallResult:
+    provider: str
+    model: str
+    function_name: str | None
+    arguments: dict
+    text: str
     prompt_token_count: int | None = None
     output_token_count: int | None = None
 
@@ -220,6 +239,86 @@ class GeminiService:
         """Send one synthetic sentence. This does not include financial data."""
         return self.generate_text(SYNTHETIC_CONNECTION_PROMPT, synthetic=True)
 
+    def select_tool_call(
+        self,
+        *,
+        sanitized_prompt: str,
+        system_instruction: str,
+        declarations: list[dict],
+        contains_personal_financial_data: bool = False,
+    ) -> GeminiFunctionCallResult:
+        """Interpret a privacy-filtered command and return a structured function call.
+
+        Never receives raw financial records, account numbers, balances, or tool results.
+        """
+        if contains_personal_financial_data:
+            raise GeminiPrivacyError(
+                "Refusing Gemini request containing unredacted personal or financial data."
+            )
+        if self._api_key and self._api_key in sanitized_prompt:
+            raise GeminiPrivacyError("Refusing Gemini request because the prompt contains the API key.")
+        cleaned = (sanitized_prompt or "").strip()
+        if not cleaned:
+            raise ValueError("Prompt is empty.")
+
+        self._require_free_tier_model()
+        client = self._require_client()
+
+        from google.genai import types
+
+        fn_decls = [
+            types.FunctionDeclaration(
+                name=d["name"],
+                description=d["description"],
+                parameters=d["parameters"],
+            )
+            for d in declarations
+        ]
+        config = types.GenerateContentConfig(
+            temperature=0,
+            max_output_tokens=max(self.max_output_tokens, 512),
+            system_instruction=system_instruction,
+            tools=[types.Tool(function_declarations=fn_decls)],
+            tool_config=types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(
+                    mode=types.FunctionCallingConfigMode.AUTO
+                )
+            ),
+            thinking_config=types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.LOW,
+            ),
+        )
+
+        try:
+            response = client.models.generate_content(
+                model=self.model,
+                contents=cleaned,
+                config=config,
+            )
+        except Exception as exc:
+            raise self._request_error(exc) from None
+
+        usage = getattr(response, "usage_metadata", None)
+        fn_calls = getattr(response, "function_calls", None) or []
+        chosen_name: str | None = None
+        chosen_args: dict = {}
+        if fn_calls:
+            first = fn_calls[0]
+            chosen_name = str(getattr(first, "name", "") or "").strip() or None
+            raw_args = getattr(first, "args", None) or {}
+            chosen_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+
+        text = str(getattr(response, "text", "") or "").strip()
+        return GeminiFunctionCallResult(
+            provider=self.provider_name,
+            model=self.model,
+            function_name=chosen_name,
+            arguments=chosen_args,
+            text=text,
+            prompt_token_count=_usage_count(usage, "prompt_token_count"),
+            output_token_count=_usage_count(usage, "candidates_token_count"),
+        )
+
     def _require_free_tier_model(self) -> None:
         tier, reason = classify_model_tier(self.model)
         if tier != "free_tier":
@@ -252,6 +351,20 @@ class GeminiService:
 
     def _request_error(self, exc: Exception) -> GeminiRequestError:
         message = redact_secrets(str(exc), self._api_key)
+        lowered = message.lower()
+        if "429" in lowered or "resource_exhausted" in lowered or "quota" in lowered or "rate limit" in lowered:
+            return GeminiQuotaError(
+                "Gemini free-tier quota is temporarily exhausted. Falling back to local processing."
+            )
+        if (
+            "location is not supported" in lowered
+            or "region" in lowered
+            or "country" in lowered
+            or "user location" in lowered
+        ):
+            return GeminiRegionError(
+                "Gemini API is unavailable in this region. Falling back to local processing."
+            )
         return GeminiRequestError(message or "Gemini request failed.")
 
 

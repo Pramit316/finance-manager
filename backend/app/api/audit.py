@@ -82,12 +82,13 @@ def _revision_to_dict(
     if account_map is not None:
         before_txns = audit_service._enrich_serialized_txns(before_txns, account_map)
         after_txns = audit_service._enrich_serialized_txns(after_txns, account_map)
-    finding = finding_map.get(r.finding_id) if finding_map else None
+    finding = finding_map.get(r.finding_id) if (finding_map and r.finding_id) else None
+    fallback_title = (r.before_snapshot or {}).get("summary_title") or r.action_type.replace("_", " ").title()
     return {
         "id": str(r.id),
-        "finding_id": str(r.finding_id),
+        "finding_id": str(r.finding_id) if r.finding_id else None,
         "finding_type": finding.finding_type if finding else None,
-        "title": finding.title if finding else None,
+        "title": finding.title if finding else fallback_title,
         "action_type": r.action_type,
         "status": r.status,
         "before_snapshot": {**(r.before_snapshot or {}), "transactions": before_txns},
@@ -243,7 +244,7 @@ def dismiss_finding(finding_id: uuid.UUID, db: Session = Depends(get_db)):
 def list_revisions(db: Session = Depends(get_db)):
     revisions = db.query(AuditRevision).order_by(AuditRevision.applied_at.desc()).all()
     account_map = {acc.id: acc for acc in db.query(Account).all()}
-    finding_ids = [r.finding_id for r in revisions]
+    finding_ids = [r.finding_id for r in revisions if r.finding_id is not None]
     finding_map = (
         {f.id: f for f in db.query(AuditFinding).filter(AuditFinding.id.in_(finding_ids)).all()}
         if finding_ids

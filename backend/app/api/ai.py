@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from typing import Optional
+import uuid
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
+from app.auth import verify_jwt
 from app.config import settings
+from app.database import get_db
+from app.services import ai_assistant_service
 from app.services.gemini_service import (
     GeminiNotConfigured,
     GeminiPrivacyError,
@@ -149,5 +154,139 @@ def parse_assist_text(req: SyntheticParseAssistRequest):
         raise HTTPException(status_code=403, detail=str(exc))
     except GeminiServiceError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ── Conversational AI Assistant Endpoints ────────────────────────────────────
+
+
+class AssistantChatRequest(BaseModel):
+    message: str
+    conversation_id: Optional[uuid.UUID] = None
+
+
+class AssistantUndoRequest(BaseModel):
+    conversation_id: Optional[uuid.UUID] = None
+
+
+def _actor_user_id(user: dict | None) -> str:
+    if user and user.get("sub"):
+        return str(user["sub"])
+    return "local-development-user"
+
+
+@router.get("/assistant/conversations")
+def list_assistant_conversations(
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    return {
+        "conversations": ai_assistant_service.list_conversations(
+            db, actor_user_id=_actor_user_id(user)
+        )
+    }
+
+
+@router.get("/assistant/conversations/{conversation_id}")
+def get_assistant_conversation(
+    conversation_id: uuid.UUID,
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    try:
+        return ai_assistant_service.get_conversation_detail(
+            db, conversation_id=conversation_id, actor_user_id=_actor_user_id(user)
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.delete("/assistant/conversations/{conversation_id}")
+def delete_assistant_conversation(
+    conversation_id: uuid.UUID,
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    try:
+        ai_assistant_service.delete_conversation(
+            db, conversation_id=conversation_id, actor_user_id=_actor_user_id(user)
+        )
+        return {"deleted": True}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.post("/assistant/chat")
+def assistant_chat(
+    req: AssistantChatRequest,
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    try:
+        return ai_assistant_service.process_chat_message(
+            db,
+            message=req.message,
+            conversation_id=req.conversation_id,
+            actor_user_id=_actor_user_id(user),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/assistant/actions/{pending_action_id}/confirm")
+def confirm_assistant_action(
+    pending_action_id: uuid.UUID,
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    try:
+        return ai_assistant_service.confirm_action(
+            db,
+            pending_action_id=pending_action_id,
+            actor_user_id=_actor_user_id(user),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/assistant/actions/{pending_action_id}/cancel")
+def cancel_assistant_action(
+    pending_action_id: uuid.UUID,
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    try:
+        return ai_assistant_service.cancel_action(
+            db,
+            pending_action_id=pending_action_id,
+            actor_user_id=_actor_user_id(user),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/assistant/undo/{revision_id}")
+def undo_assistant_revision(
+    revision_id: uuid.UUID,
+    body: Optional[AssistantUndoRequest] = None,
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    try:
+        return ai_assistant_service.undo_revision_for_user(
+            db,
+            revision_id=revision_id,
+            actor_user_id=_actor_user_id(user),
+            conversation_id=body.conversation_id if body else None,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

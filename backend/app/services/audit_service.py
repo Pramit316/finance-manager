@@ -1077,7 +1077,11 @@ def rollback_revision(db: Session, revision_id: uuid.UUID) -> AuditRevision:
 
     revision.status = "ROLLED_BACK"
     revision.rolled_back_at = datetime.now(timezone.utc)
-    finding = db.query(AuditFinding).filter(AuditFinding.id == revision.finding_id).first()
+    finding = (
+        db.query(AuditFinding).filter(AuditFinding.id == revision.finding_id).first()
+        if revision.finding_id is not None
+        else None
+    )
     if finding:
         finding.status = "OPEN"
         finding.updated_at = datetime.now(timezone.utc)

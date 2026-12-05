@@ -86,6 +86,10 @@ def ensure_schema_columns(bind_engine=None) -> None:
             f"ALTER TABLE statement_imports ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0",
         )
 
+    if dialect == "postgresql" and inspector.has_table("audit_revisions"):
+        with target.begin() as conn:
+            conn.execute(text("ALTER TABLE audit_revisions ALTER COLUMN finding_id DROP NOT NULL"))
+
 
 def get_db() -> Session:
     """FastAPI dependency that yields a database session."""
