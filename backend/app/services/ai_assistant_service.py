@@ -24,7 +24,7 @@ from app.models.assistant import (
 )
 from app.models.audit import AuditRevision
 from app.services import ai_assistant_tools as tools
-from app.services import audit_service
+from app.services import audit_service, financial_context_service
 from app.services.gemini_service import (
     GeminiNotConfigured,
     GeminiPrivacyError,
@@ -37,91 +37,131 @@ from app.services.gemini_service import (
 
 
 SYSTEM_INSTRUCTION = (
-    "You are FinTrack's conversational AI financial assistant. Your job is to interpret the user's "
-    "intent and call one or more permitted FinTrack tools with structured parameters.\n"
+    "You are FinTrack's read-only conversational AI financial analyst. Your job is to interpret the user's "
+    "intent and call one or more permitted read-only FinTrack analysis or inspection tools.\n"
     "Critical rules:\n"
-    "1. NEVER invent SQL, Python, shell commands, or user IDs.\n"
+    "1. NEVER invent financial numbers, balances, SQL, Python, shell commands, or user IDs.\n"
     "2. Preserve placeholder tokens such as MERCHANT_1, REF_1, or AMOUNT_1 verbatim inside arguments.\n"
-    "3. Anything mentioning Financial Health, checklist, audit findings, detected issues, or recommended changes "
-    "MUST call Financial Health tools (get_financial_health_summary, list_open_audit_findings, "
-    "get_audit_finding_details, explain_audit_finding, preview_audit_correction, preview_bulk_audit_corrections, "
-    "get_correction_history, preview_rollback). NEVER call search_transactions just because the user said 'transactions'.\n"
-    "4. For follow-up references like 'fix the first three', 'show the second one', 'why didn't you fix the others?', "
-    "'fix those', or 'undo the changes', use ordinal_index / count / explain_skipped / preview_rollback.\n"
-    "5. For greetings ('hi', 'hello', 'thanks') or general questions, respond warmly and concisely without calling a tool.\n"
+    "3. Write modifications (deleting, editing, merging, applying audit fixes, or undoing) are currently disabled in chat. "
+    "For financial performance, budget, plan, savings, recurring bill, or category questions, choose the matching read-only analysis tool "
+    "(analyze_financial_overview, analyze_financial_plan, compare_spending_periods, analyze_savings_and_cashflow, "
+    "analyze_recurring_and_fixed_expenses, analyze_spending_opportunities).\n"
+    "4. Anything mentioning Financial Health, checklist, audit findings, or detected issues must use read-only Financial Health tools "
+    "(get_financial_health_summary, list_open_audit_findings, get_audit_finding_details, explain_audit_finding, get_correction_history).\n"
+    "5. For greetings ('hi', 'hello', 'thanks') or general questions, respond warmly without calling a tool.\n"
     "6. If a request is ambiguous or unsupported, ask a short clarifying question instead of calling search_transactions."
 )
 
 GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
-    # ── Financial Health & Audit Tools ───────────────────────────────────────
+    # ── Read-Only Personal Financial Analyst Tools ───────────────────────────
     {
-        "name": "get_financial_health_summary",
-        "description": "Get an overview of Financial Health / audit findings (open, safely auto-fixable, manual-review counts, grouped by issue type).",
+        "name": "analyze_financial_overview",
+        "description": "Analyse overall financial performance (income, expenses, net savings, savings rate, balance, plan progress, reliability) — use for 'How am I doing financially?', 'Give me a monthly financial summary', or general 'How am I doing?' on Dashboard.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "account_name": {"type": "STRING"},
+                "period": {"type": "STRING", "description": "this_month, last_month, this_year, last_30_days, or all_time."},
+                "date_from": {"type": "STRING"},
+                "date_to": {"type": "STRING"},
             },
         },
     },
     {
+        "name": "analyze_financial_plan",
+        "description": "Analyse the user's saved Monthly Financial Plan & budgets (planned vs actual income/consumption/saving, budget remaining, over-budget/near-limit categories, pace estimate).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "year": {"type": "INTEGER"},
+                "month": {"type": "INTEGER"},
+                "period": {"type": "STRING"},
+            },
+        },
+    },
+    {
+        "name": "compare_spending_periods",
+        "description": "Compare current month/period spending against the previous period and explain which categories drove increases or decreases ('Compare my spending this month with last month', 'Why have my expenses increased?').",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "period": {"type": "STRING"},
+                "date_from": {"type": "STRING"},
+                "date_to": {"type": "STRING"},
+            },
+        },
+    },
+    {
+        "name": "analyze_savings_and_cashflow",
+        "description": "Analyse net savings, savings rate, cash flow, and savings trend ('How much money am I saving?').",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "period": {"type": "STRING"},
+            },
+        },
+    },
+    {
+        "name": "analyze_recurring_and_fixed_expenses",
+        "description": "Identify fixed vs variable spending, largest multi-month recurring expenses, and estimated upcoming bills ('What are my largest recurring expenses?').",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "period": {"type": "STRING"},
+            },
+        },
+    },
+    {
+        "name": "analyze_spending_opportunities",
+        "description": "Identify categories exceeding budget, unplanned spending, rising expenses, and uncategorised items ('Where am I spending unnecessarily?', 'Which spending categories should I review?', 'What should I focus on next month?').",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "period": {"type": "STRING"},
+            },
+        },
+    },
+    # ── Read-Only Financial Health & Audit Tools ─────────────────────────────
+    {
+        "name": "get_financial_health_summary",
+        "description": "Get an overview of Financial Health / audit findings (open, auto-fixable, manual-review counts, grouped by issue type).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"account_name": {"type": "STRING"}},
+        },
+    },
+    {
         "name": "list_open_audit_findings",
-        "description": "List open Financial Health / audit checklist findings with numbered indices so the user can inspect or choose items.",
+        "description": "List open Financial Health / audit checklist findings with numbered indices.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "account_name": {"type": "STRING"},
                 "finding_type": {"type": "STRING"},
                 "severity": {"type": "STRING"},
-                "auto_fixable_only": {"type": "BOOLEAN"},
                 "limit": {"type": "INTEGER"},
             },
         },
     },
     {
         "name": "get_audit_finding_details",
-        "description": "Show detailed information for one specific audit finding (e.g. 'show me the second one').",
+        "description": "Show detailed information for one specific audit finding.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "finding_id": {"type": "STRING"},
-                "ordinal_index": {"type": "INTEGER", "description": "1-based index from the previous findings list."},
+                "ordinal_index": {"type": "INTEGER"},
             },
         },
     },
     {
         "name": "explain_audit_finding",
-        "description": "Explain why audit issues were flagged, or why remaining/skipped findings require manual review instead of auto-fixing.",
+        "description": "Explain why audit issues were flagged or why remaining findings require manual review.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "finding_id": {"type": "STRING"},
                 "ordinal_index": {"type": "INTEGER"},
-                "explain_skipped": {"type": "BOOLEAN", "description": "Set true when asked why remaining/other items weren't fixed."},
-            },
-        },
-    },
-    {
-        "name": "preview_audit_correction",
-        "description": "Prepare a preview for fixing one specific Financial Health finding by ID or 1-based ordinal_index.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "finding_id": {"type": "STRING"},
-                "ordinal_index": {"type": "INTEGER"},
-            },
-        },
-    },
-    {
-        "name": "preview_bulk_audit_corrections",
-        "description": "Prepare a combined deterministic preview of all recommended Financial Health corrections (or the first N findings such as count=3).",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "account_name": {"type": "STRING"},
-                "finding_type": {"type": "STRING"},
-                "count": {"type": "INTEGER", "description": "Optional number of findings to fix (e.g. 3 for 'first three')."},
-                "indices": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                "explain_skipped": {"type": "BOOLEAN"},
             },
         },
     },
@@ -130,22 +170,10 @@ GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "description": "List recent applied and rolled-back corrections in audit history.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {
-                "limit": {"type": "INTEGER"},
-            },
+            "properties": {"limit": {"type": "INTEGER"}},
         },
     },
-    {
-        "name": "preview_rollback",
-        "description": "Preview undoing/rolling back the most recent applied correction(s) or batch of changes.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "revision_id": {"type": "STRING"},
-            },
-        },
-    },
-    # ── Transaction, Analytics & Cleanup Tools ───────────────────────────────
+    # ── Read-Only Transaction & Account Inspection Tools ─────────────────────
     {
         "name": "search_transactions",
         "description": "Explicitly search transactions by keyword, merchant, account name, category, transaction kind, or date range.",
@@ -193,9 +221,7 @@ GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "description": "Find potential duplicate transactions across statements and Gmail alerts.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {
-                "account_name": {"type": "STRING"},
-            },
+            "properties": {"account_name": {"type": "STRING"}},
         },
     },
     {
@@ -256,63 +282,6 @@ GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "period": {"type": "STRING"},
                 "date_from": {"type": "STRING"},
                 "date_to": {"type": "STRING"},
-                "account_name": {"type": "STRING"},
-            },
-        },
-    },
-    {
-        "name": "preview_delete_transactions",
-        "description": "Preview deleting specific filtered transactions (e.g. unknown transactions with zero amounts).",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "unknown_only": {"type": "BOOLEAN"},
-                "zero_amount_only": {"type": "BOOLEAN"},
-                "search_query": {"type": "STRING"},
-                "account_name": {"type": "STRING"},
-                "date_from": {"type": "STRING"},
-                "date_to": {"type": "STRING"},
-            },
-        },
-    },
-    {
-        "name": "preview_update_category",
-        "description": "Preview categorising matching transactions (e.g. all MERCHANT_1 payments as Groceries).",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "search_query": {"type": "STRING"},
-                "category": {"type": "STRING"},
-                "transaction_kind": {"type": "STRING"},
-                "only_uncategorised": {"type": "BOOLEAN"},
-                "period": {"type": "STRING"},
-                "account_name": {"type": "STRING"},
-            },
-            "required": ["category"],
-        },
-    },
-    {
-        "name": "preview_update_transaction",
-        "description": "Preview updating a single transaction's category, type, or merchant.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "transaction_id": {"type": "STRING"},
-                "search_query": {"type": "STRING"},
-                "category": {"type": "STRING"},
-                "transaction_kind": {"type": "STRING"},
-                "merchant": {"type": "STRING"},
-                "date_from": {"type": "STRING"},
-                "date_to": {"type": "STRING"},
-            },
-        },
-    },
-    {
-        "name": "preview_merge_duplicates",
-        "description": "Preview safely merging duplicate cross-source transactions.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
                 "account_name": {"type": "STRING"},
             },
         },
@@ -491,7 +460,7 @@ def _try_local_ollama_chat(sanitized_prompt: str, context_note: str) -> Optional
     if not base_url or not model:
         return None
     prompt = (
-        "You are FinTrack's helpful financial assistant running locally. "
+        "You are FinTrack's helpful financial analyst running locally. "
         "Reply briefly and conversationally (do not invent financial numbers or SQL). "
         f"{context_note}\nUser: {sanitized_prompt}"
     )
@@ -511,10 +480,45 @@ def _try_local_ollama_chat(sanitized_prompt: str, context_note: str) -> Optional
         return None
 
 
+def _try_local_ollama_interpretation(user_prompt: str, deterministic_markdown: str) -> Optional[str]:
+    """Use private local Ollama (when configured & reachable) for concise interpretation without inventing numbers."""
+    base_url = settings.OLLAMA_BASE_URL.strip().rstrip("/")
+    model = settings.OLLAMA_MODEL.strip()
+    if not base_url or not model:
+        return None
+    prompt = (
+        "You are FinTrack's private local financial analyst. Based ONLY on the verified figures below, "
+        "give 2 concise practical sentences answering the user's question. Never invent or alter any numbers.\n\n"
+        f"User question: {user_prompt}\n\nVerified summary:\n{deterministic_markdown}"
+    )
+    payload = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            txt = str(data.get("response") or "").strip()
+            return txt or None
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return None
+
+
+_WRITES_DISABLED_MSG = (
+    "Conversational transaction edits, deletions, merges, and rollbacks are temporarily disabled in the AI Assistant.\n\n"
+    "To make changes safely, please use the **Financial Health Check** (`/audit`) or **Transactions** (`/transactions`) page. "
+    "I can still analyse your spending, budgets, financial plan, recurring bills, and audit findings in read-only mode!"
+)
+
+
 def parse_intent_locally(
     user_prompt: str,
     *,
     context_refs: Optional[dict[str, Any]] = None,
+    page_context: Optional[dict[str, Any]] = None,
 ) -> tuple[list[tuple[str, dict[str, Any]]], str]:
     """Deterministic conversational intent router returning ([(tool_name, args), ...], direct_reply)."""
     raw = (user_prompt or "").strip()
@@ -522,6 +526,14 @@ def parse_intent_locally(
     stripped_alpha = re.sub(r"[^a-z\s]", "", low).strip()
     common = _extract_period_and_account(raw)
     has_ctx_findings = bool((context_refs or {}).get("listed_finding_ids"))
+    active_page = str((page_context or {}).get("page") or "dashboard").lower()
+    if (
+        not any(common.get(key) for key in ("period", "date_from", "date_to"))
+        and bool((page_context or {}).get("all_time"))
+        and active_page in {"dashboard", "transactions"}
+        and any(phrase in low for phrase in ("monthly summary", "monthly overview", "monthly income", "monthly expenses"))
+    ):
+        common["period"] = "this_month"
 
     # 1. Greetings, thanks, and capability questions
     if stripped_alpha in {
@@ -530,27 +542,29 @@ def parse_intent_locally(
     }:
         return (
             [],
-            "Hi! I'm your **FinTrack Assistant**.\n\n"
-            "I can review your **Financial Health checklist**, prepare and explain recommended fixes, "
-            "categorise merchants, find duplicates, check missing Gmail sync entries, or summarize your income and expenses. "
-            "What would you like to check first?",
+            "Hi! I'm your **FinTrack Financial Analyst**.\n\n"
+            "I can analyse your monthly income, expenses, budgets, and **Monthly Plan**, compare spending with last month, "
+            "highlight recurring commitments, and review **Financial Health** findings. "
+            "What would you like to explore?",
         )
 
     if stripped_alpha in {"thanks", "thank you", "ty", "thx", "awesome", "great", "ok", "okay"}:
-        return ([], "You're welcome! Let me know if you'd like to review anything else in your accounts or Financial Health checklist.")
+        return ([], "You're welcome! Ask anytime if you want to check your budget, savings rate, or category spending.")
 
     if any(p in low for p in ("what can you do", "help me", "how do you work", "commands")):
         return (
             [],
-            "Here is what I can help you with right now:\n\n"
-            "- **Financial Health & Audit:** Review detected issues, explain why items need manual review, and prepare safe bulk or individual fixes.\n"
-            "- **Cleanup & Categorisation:** Merge duplicate transactions, delete Rs. 0.00 unknown rows, or categorise merchants like Bhatbhateni.\n"
-            "- **Analytics & Search:** Summarize monthly expenses, income, account balances, or search specific payments.\n"
-            "- **Safe Rollback:** Every write requires your explicit confirmation and can be undone anytime.",
+            "Here is what I can analyse for you in read-only mode:\n\n"
+            "- **Financial Overview:** Monthly income, spending, savings rate, and account balances.\n"
+            "- **Financial Plan & Budget:** Planned vs actual category spending, remaining limits, and pace estimates.\n"
+            "- **Trends & Opportunities:** Month-over-month comparisons, recurring bills, and unnecessary spending areas.\n"
+            "- **Financial Health Inspection:** Review detected duplicates, missing amounts, and Gmail sync gaps.",
         )
 
-    # 2. Undo / rollback
+    # 2. Write / mutation intents (gated cleanly while CONVERSATIONAL_WRITES_ENABLED is False)
     if any(w in low for w in ("undo", "rollback", "roll back", "revert")):
+        if not tools.CONVERSATIONAL_WRITES_ENABLED:
+            return ([], _WRITES_DISABLED_MSG)
         return ([("preview_rollback", {})], "")
 
     # 3. Explanation of why other/skipped items weren't fixed
@@ -560,17 +574,21 @@ def parse_intent_locally(
     ):
         return ([("explain_audit_finding", {"explain_skipped": True})], "")
 
-    # 4. Ordinal / contextual references ("fix the first three", "fix those", "show me the second one")
+    # 4. Ordinal / contextual references
     first_n_m = re.search(r"\b(?:fix|apply|approve|repair|resolve)\s+(?:the\s+)?first\s+([a-z0-9]+)\b", low)
     if first_n_m:
+        if not tools.CONVERSATIONAL_WRITES_ENABLED:
+            return ([], _WRITES_DISABLED_MSG)
         cnt = _parse_ordinal_token(first_n_m.group(1))
         if cnt:
             return ([("preview_bulk_audit_corrections", {**common, "count": cnt})], "")
 
     ordinal_fix_m = re.search(r"\b(?:fix|apply|approve|repair|resolve)\s+(?:the\s+)?([a-z0-9]+)(?:\s+one|\s+issue|\s+finding)?\b", low)
-    if ordinal_fix_m:
+    if ordinal_fix_m and has_ctx_findings:
+        if not tools.CONVERSATIONAL_WRITES_ENABLED:
+            return ([], _WRITES_DISABLED_MSG)
         ord_val = _parse_ordinal_token(ordinal_fix_m.group(1))
-        if ord_val and has_ctx_findings:
+        if ord_val:
             return ([("preview_audit_correction", {"ordinal_index": ord_val})], "")
 
     ordinal_show_m = re.search(
@@ -583,46 +601,44 @@ def parse_intent_locally(
             return ([("get_audit_finding_details", {"ordinal_index": ord_val})], "")
 
     if re.search(r"\b(?:fix|apply|approve|resolve)\s+(?:those|them|these|all of them)\b", low) and has_ctx_findings:
+        if not tools.CONVERSATIONAL_WRITES_ENABLED:
+            return ([], _WRITES_DISABLED_MSG)
         return ([("preview_bulk_audit_corrections", common)], "")
 
-    # 5. Financial Health / Checklist / Audit Findings / Recommended Changes (BEFORE any transaction search!)
+    # 5. Financial Health / Checklist / Audit Findings
     is_health_topic = any(
         kw in low
         for kw in (
             "financial health", "health check", "checklist", "check list", "check-list",
             "audit", "recommended changes", "recommended fixes", "recommended corrections",
             "recommendations", "detected issues", "what issues", "open issues", "findings",
-            "what's wrong", "whats wrong",
+            "what's wrong", "whats wrong", "reliable", "unreliable",
         )
     )
     if is_health_topic:
         wants_apply = any(
             w in low for w in ("apply", "fix", "accept", "approve", "prepare", "resolve", "clean up", "reconcile")
         )
+        if wants_apply and not tools.CONVERSATIONAL_WRITES_ENABLED:
+            return ([("get_financial_health_summary", common)], _WRITES_DISABLED_MSG)
         wants_list = any(w in low for w in ("what issues", "list", "show me", "which issues", "did you find", "found"))
-        wants_summary = any(w in low for w in ("summary", "overview", "status", "how is"))
-        planned: list[tuple[str, dict[str, Any]]] = []
-        if wants_list and wants_apply:
-            planned.append(("list_open_audit_findings", common))
-            planned.append(("preview_bulk_audit_corrections", common))
-        elif wants_apply:
-            planned.append(("preview_bulk_audit_corrections", common))
-        elif wants_list:
-            planned.append(("list_open_audit_findings", common))
-        elif wants_summary or "health" in low or "checklist" in low or "check list" in low:
-            planned.append(("get_financial_health_summary", common))
-        else:
-            planned.append(("list_open_audit_findings", common))
-        return (planned, "")
+        wants_summary = any(w in low for w in ("summary", "overview", "status", "how is", "reliable", "unreliable"))
+        if wants_list:
+            return ([("list_open_audit_findings", common)], "")
+        if wants_summary or "health" in low or "checklist" in low or "check list" in low:
+            return ([("get_financial_health_summary", common)], "")
+        return ([("list_open_audit_findings", common)], "")
 
     # 6. Correction history
     if any(p in low for p in ("correction history", "change history", "audit history", "what did you fix", "applied corrections")):
         return ([("get_correction_history", {})], "")
 
-    # 7. Delete / remove unknown or zero-amount transactions
+    # 7. Delete / categorise / merge write commands -> politely enforce read-only when disabled
     if any(w in low for w in ("delete", "remove", "purge")) and (
         "unknown" in low or "zero" in low or "0.00" in low or "duplicate" in low
     ):
+        if not tools.CONVERSATIONAL_WRITES_ENABLED:
+            return ([], _WRITES_DISABLED_MSG)
         if "duplicate" in low:
             return ([("preview_merge_duplicates", common)], "")
         return (
@@ -637,9 +653,10 @@ def parse_intent_locally(
             "",
         )
 
-    # 8. Categorise / tag X as Y
     cat_match = _CATEGORISE_PHRASE_RE.search(raw)
     if cat_match:
+        if not tools.CONVERSATIONAL_WRITES_ENABLED:
+            return ([], _WRITES_DISABLED_MSG)
         target = cat_match.group(1).strip().strip("'\"")
         target_cat = cat_match.group(2).strip().strip("'\"")
         return (
@@ -647,27 +664,56 @@ def parse_intent_locally(
             "",
         )
 
-    # 9. Duplicates & Reconciliation
     if ("merge" in low or "consolidate" in low) and "duplicate" in low:
+        if not tools.CONVERSATIONAL_WRITES_ENABLED:
+            return ([], _WRITES_DISABLED_MSG)
         return ([("preview_merge_duplicates", common)], "")
     if any(w in low for w in ("reconcile", "auto-fix", "autofix", "apply reconciliation")):
+        if not tools.CONVERSATIONAL_WRITES_ENABLED:
+            return ([], _WRITES_DISABLED_MSG)
         return ([("preview_bulk_audit_corrections", common)], "")
+
+    # 8. Personal Financial Analysis Capabilities (12+ core analyst questions & page-aware routing)
+    if any(p in low for p in ("financial plan", "monthly plan", "more than i planned", "stay within", "budget", "planned")):
+        return ([("analyze_financial_plan", common)], "")
+
+    if (
+        any(p in low for p in ("compare", "last month", "previous month", "expenses increased", "spending increased", "why have my expenses"))
+        or ("why" in low and any(w in low for w in ("expense", "expenses", "spending", "higher", "increased")))
+    ):
+        return ([("compare_spending_periods", common)], "")
+
+    if any(p in low for p in ("saving", "savings", "savings rate", "cash flow", "cashflow")):
+        return ([("analyze_savings_and_cashflow", common)], "")
+
+    if any(p in low for p in ("recurring", "fixed expense", "fixed vs", "upcoming bill", "subscriptions")):
+        return ([("analyze_recurring_and_fixed_expenses", common)], "")
+
+    if any(p in low for p in ("unnecessarily", "should i review", "focus on next month", "cut back", "overspending", "spending opportunities")):
+        return ([("analyze_spending_opportunities", common)], "")
+
+    if any(p in low for p in ("how am i doing", "financial summary", "monthly summary", "overview", "summarize my")):
+        if active_page == "budget":
+            return ([("analyze_financial_plan", common)], "")
+        if active_page == "audit":
+            return ([("get_financial_health_summary", common)], "")
+        return ([("analyze_financial_overview", common)], "")
+
+    # 9. Duplicates, Gmail sync gaps & balance diagnostics
     if "duplicate" in low:
         return ([("find_duplicate_transactions", common)], "")
-
-    # 10. Gmail sync gaps or incorrect balance diagnostics
     if "gmail" in low:
         return ([("run_transaction_audit", {**common, "include_gmail_gap_check": True})], "")
     if "balance" in low and any(w in low for w in ("incorrect", "wrong", "mismatch", "why", "off", "broken", "doesn't match")):
         return ([("run_transaction_audit", {**common, "include_gmail_gap_check": False})], "")
 
-    # 11. Uncategorised / Unknown listings
+    # 10. Uncategorised / Unknown listings
     if "uncategorised" in low or "uncategorized" in low or "missing category" in low or "without category" in low:
         return ([("get_uncategorised_transactions", common)], "")
     if "unknown" in low and any(w in low for w in ("show", "find", "list", "get", "what", "which")):
         return ([("get_unknown_transactions", {**common, "zero_amount_only": ("zero" in low or "0.00" in low)})], "")
 
-    # 12. Analytics & Balances
+    # 11. Balances & specific totals
     if "balance" in low:
         return ([("calculate_account_balance", common)], "")
     if "category" in low and any(w in low for w in ("summary", "breakdown", "total", "totals", "by category")):
@@ -681,7 +727,7 @@ def parse_intent_locally(
     if multi_analytics:
         return (multi_analytics, "")
 
-    # 13. Explicit transaction search ONLY (never match arbitrary sentences containing "transactions")
+    # 12. Explicit transaction search ONLY
     search_match = re.search(
         r"(?i)(?:search|find|show|list|get)\s+(?:me\s+)?(?:all\s+)?(?:transactions?|payments?)\s+(?:for|from|at|to|matching|with|involving)\s+(.+?)\.?$",
         raw,
@@ -692,7 +738,6 @@ def parse_intent_locally(
     if re.search(r"(?i)^(?:show|list|view|get)\s+(?:me\s+)?(?:my\s+)?(?:recent|latest|all)\s+transactions\.?$", raw):
         return ([("search_transactions", {**common, "limit": 20})], "")
 
-    # 14. Unsupported or ambiguous request — ask for clarification instead of dumping 445 rows!
     return ([], "")
 
 
@@ -746,34 +791,37 @@ def _select_intent(
     *,
     context_hint: str = "",
     context_refs: Optional[dict[str, Any]] = None,
+    page_context: Optional[dict[str, Any]] = None,
 ) -> tuple[list[tuple[str, dict[str, Any]]], str, str, Optional[str]]:
     """Return (tool_calls_list, interpreter_mode, direct_reply, availability_notice)."""
     sanitized = sanitize_prompt_for_gemini(user_prompt)
+    local_planned, local_direct = parse_intent_locally(
+        user_prompt, context_refs=context_refs, page_context=page_context
+    )
     if sanitized.block_cloud:
-        planned, direct = parse_intent_locally(user_prompt, context_refs=context_refs)
-        return planned, "local_privacy_guard", direct, sanitized.block_reason
+        return local_planned, "local_privacy_guard", local_direct, sanitized.block_reason
 
-    # Fast deterministic path for pure greetings so we don't waste Gemini quota on "Hi"
-    local_planned, local_direct = parse_intent_locally(user_prompt, context_refs=context_refs)
-    stripped_alpha = re.sub(r"[^a-z\s]", "", (user_prompt or "").lower()).strip()
-    if not local_planned and local_direct and stripped_alpha in {"hi", "hello", "hey", "thanks", "thank you", "namaste"}:
-        return [], "conversational_local", local_direct, None
+    # Fast deterministic path for greetings or disabled write requests without wasting Gemini quota
+    if not local_planned and local_direct:
+        return [], "deterministic_analyst", local_direct, None
 
     svc = GeminiService.from_settings()
     if not svc.configured:
         return _handle_unavailable_fallback(
             user_prompt,
             context_refs=context_refs,
+            page_context=page_context,
             context_hint=context_hint,
             sanitized=sanitized,
             mode="local_unconfigured",
             notice=None,
         )
 
+    page_name = str((page_context or {}).get("page") or "dashboard")
     prompt_for_gemini = (
-        f"{context_hint}\nUser request: {sanitized.scrubbed_text}"
+        f"active_page={page_name}. {context_hint}\nUser request: {sanitized.scrubbed_text}"
         if context_hint
-        else sanitized.scrubbed_text
+        else f"active_page={page_name}.\nUser request: {sanitized.scrubbed_text}"
     )
 
     try:
@@ -796,42 +844,46 @@ def _select_intent(
         if valid_calls:
             return valid_calls, f"gemini ({res.model})", "", None
 
-        # If Gemini answered conversationally without calling a tool (e.g. clarification or general Q), honor it!
         if res.text:
+            if local_planned:
+                return local_planned, "deterministic_analyst", "", None
             return [], f"gemini ({res.model})", res.text, None
 
         if local_planned:
-            return local_planned, "local_deterministic", "", None
+            return local_planned, "deterministic_analyst", "", None
         return [], f"gemini ({res.model})", (
-            "Could you clarify what you'd like me to do? For example, I can review your Financial Health findings, prepare recommended fixes, or summarize expenses."
+            "Could you clarify what you'd like me to analyse? For example, I can review your Financial Plan, compare monthly spending, or check your Financial Health."
         ), None
 
     except GeminiQuotaError:
         return _handle_unavailable_fallback(
             user_prompt,
             context_refs=context_refs,
+            page_context=page_context,
             context_hint=context_hint,
             sanitized=sanitized,
             mode="local_fallback_quota",
-            notice="Gemini free-tier quota is temporarily reached, so I'm using FinTrack's built-in assistant for your Financial Health and transaction operations.",
+            notice="Gemini quota is currently limited — using FinTrack's built-in financial analyst.",
         )
     except GeminiRegionError:
         return _handle_unavailable_fallback(
             user_prompt,
             context_refs=context_refs,
+            page_context=page_context,
             context_hint=context_hint,
             sanitized=sanitized,
             mode="local_fallback_region",
-            notice="Gemini is temporarily unavailable in this server region, but I can still review your Financial Health findings and prepare corrections.",
+            notice="Gemini is unavailable in this server region — using FinTrack's built-in financial analyst.",
         )
-    except (GeminiNotConfigured, GeminiTierError, GeminiPrivacyError, GeminiServiceError) as exc:
+    except (GeminiNotConfigured, GeminiTierError, GeminiPrivacyError, GeminiServiceError):
         return _handle_unavailable_fallback(
             user_prompt,
             context_refs=context_refs,
+            page_context=page_context,
             context_hint=context_hint,
             sanitized=sanitized,
             mode="local_fallback",
-            notice=f"Cloud AI is temporarily unavailable ({exc}), using FinTrack's built-in assistant.",
+            notice="Cloud AI is temporarily unavailable — using FinTrack's built-in financial analyst.",
         )
 
 
@@ -839,30 +891,31 @@ def _handle_unavailable_fallback(
     user_prompt: str,
     *,
     context_refs: Optional[dict[str, Any]],
+    page_context: Optional[dict[str, Any]],
     context_hint: str,
     sanitized: SanitizedPrompt,
     mode: str,
     notice: Optional[str],
 ) -> tuple[list[tuple[str, dict[str, Any]]], str, str, Optional[str]]:
-    local_planned, local_direct = parse_intent_locally(user_prompt, context_refs=context_refs)
+    local_planned, local_direct = parse_intent_locally(
+        user_prompt, context_refs=context_refs, page_context=page_context
+    )
     if local_planned:
-        return local_planned, mode, "", notice
+        return local_planned, mode, local_direct, notice
     if local_direct:
         return [], mode, local_direct, notice
 
-    # Try local Ollama if configured for broader conversational phrasing
     ollama_reply = _try_local_ollama_chat(sanitized.scrubbed_text or user_prompt, context_hint)
     if ollama_reply:
         return [], "ollama_local", ollama_reply, notice
 
-    # Clear clarification instead of executing unrelated transaction search
     clarify = (
-        "I wasn't sure which action you meant. Here's what I can do right away:\n\n"
-        "- Review or apply **Financial Health** checklist fixes (`\"What issues did you find?\"` or `\"Apply all recommended changes\"`)\n"
-        "- Explain skipped items or undo recent changes (`\"Why didn't you fix the others?\"` or `\"Undo the changes\"`)\n"
-        "- Categorise merchants or clean up zero-amount unknown rows (`\"Delete unknown transactions with zero amounts\"`)\n"
-        "- Summarize income, expenses, or balances (`\"Show my expenses for this month\"`)\n\n"
-        "Could you rephrase what you'd like me to check?"
+        "I wasn't sure which financial question you meant. Try asking:\n\n"
+        "- `How am I doing financially this month?`\n"
+        "- `Analyse my financial plan.`\n"
+        "- `Compare my spending this month with last month.`\n"
+        "- `What are my largest recurring expenses?`\n"
+        "- `Which spending categories should I review?`"
     )
     return [], mode, clarify, notice
 
@@ -948,12 +1001,24 @@ def delete_conversation(db: Session, *, conversation_id: uuid.UUID, actor_user_i
     db.commit()
 
 
+def get_context_insights(
+    db: Session,
+    *,
+    raw_page_context: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    ctx = financial_context_service.build_financial_context(
+        db, raw_page_context=raw_page_context
+    )
+    return financial_context_service.build_proactive_insights(ctx)
+
+
 def process_chat_message(
     db: Session,
     *,
     message: str,
     conversation_id: Optional[uuid.UUID],
     actor_user_id: str,
+    page_context: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     cleaned = (message or "").strip()
     if not cleaned:
@@ -986,6 +1051,7 @@ def process_chat_message(
         cleaned,
         context_hint=context_hint,
         context_refs=context_refs,
+        page_context=page_context,
     )
 
     result_payload: dict[str, Any] = {}
@@ -1005,6 +1071,7 @@ def process_chat_message(
                     conversation_id=conv.id,
                     actor_user_id=actor_user_id,
                     context_refs=combined_refs,
+                    page_context=page_context,
                 )
                 if res.get("context_refs"):
                     combined_refs.update(res["context_refs"])
@@ -1013,7 +1080,6 @@ def process_chat_message(
                 if res.get("message"):
                     combined_messages.append(res["message"])
 
-                # Prefer write_preview as primary interactive card if multi-tool includes one
                 if not result_payload or res.get("kind") == "write_preview":
                     if result_payload:
                         secondary_results.append(result_payload)
@@ -1027,16 +1093,24 @@ def process_chat_message(
                     result_payload = {"kind": "error", "error": str(exc)}
                     primary_tool = tool_name
 
+        if direct_reply and primary_tool == "get_financial_health_summary" and not tools.CONVERSATIONAL_WRITES_ENABLED:
+            combined_messages.insert(0, direct_reply)
         reply_text = "\n\n".join(combined_messages) if combined_messages else "Done."
+
+        # Optional private local Ollama insight polish (never calls Gemini!)
+        if result_payload.get("kind") in ("financial_analysis", "plan_analysis"):
+            ollama_note = _try_local_ollama_interpretation(cleaned, reply_text)
+            if ollama_note:
+                reply_text = f"{reply_text}\n\n**Private Local Analyst Takeaway:**\n{ollama_note}"
+                interpreter_mode = f"{interpreter_mode} + ollama_local"
     else:
         reply_text = direct_reply
         follow_ups = [
-            "What issues did you find?",
-            "Apply all recommended changes.",
-            "Show my expenses for this month.",
+            "How am I doing financially this month?",
+            "Analyse my financial plan.",
+            "Compare my spending this month with last month.",
         ]
 
-    # Deduplicate follow-up chips cleanly
     dedup_follow_ups = list(dict.fromkeys(follow_ups))[:4]
 
     meta: dict[str, Any] = {
@@ -1089,17 +1163,18 @@ def stream_chat_message(
     message: str,
     conversation_id: Optional[uuid.UUID],
     actor_user_id: str,
+    page_context: Optional[dict[str, Any]] = None,
 ) -> Iterator[str]:
     """Yield SSE events for progressive loading indicator and streamed response text."""
-    yield f"data: {json.dumps({'type': 'status', 'text': 'Reviewing your Financial Health findings and request...'})}\n\n"
+    yield f"data: {json.dumps({'type': 'status', 'text': 'Analysing your verified financial data...'})}\n\n"
     payload = process_chat_message(
         db,
         message=message,
         conversation_id=conversation_id,
         actor_user_id=actor_user_id,
+        page_context=page_context,
     )
     content = payload["assistant_message"]["content"]
-    # Stream word-group chunks smoothly for responsive ChatGPT-style UX
     words = content.split(" ")
     chunk_size = 8
     for i in range(0, len(words), chunk_size):
@@ -1221,6 +1296,11 @@ def undo_revision_for_user(
     actor_user_id: str,
     conversation_id: Optional[uuid.UUID] = None,
 ) -> dict[str, Any]:
+    if not tools.CONVERSATIONAL_WRITES_ENABLED:
+        raise ValueError(
+            "Conversational rollback is temporarily disabled in the AI Assistant. "
+            "Use Financial Health Check -> Change History to undo corrections."
+        )
     rev = db.query(AuditRevision).filter(AuditRevision.id == revision_id).first()
     if not rev:
         raise ValueError("Revision not found.")

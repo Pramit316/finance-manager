@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Plus, Save } from 'lucide-react';
 import { API } from '../config';
 import { authFetch } from '../lib/api';
+import { usePageAssistantContext } from '../context/AssistantContext';
 const money = (value: string | number | null | undefined) => `NPR ${new Intl.NumberFormat('en-NP', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(value || 0))}`;
 type Allocation = { category: string; planned_amount: string; allocation_type: string };
 
@@ -22,6 +23,8 @@ export const Budget: React.FC = () => {
   ]);
   const [message, setMessage] = useState('');
   const [categories, setCategories] = useState<string[]>([]);
+
+  usePageAssistantContext({ page: 'budget', year, month });
 
   const load = async () => {
     const [res, categoriesRes] = await Promise.all([

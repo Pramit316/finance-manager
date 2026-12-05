@@ -170,6 +170,11 @@ def parse_assist_text(req: SyntheticParseAssistRequest):
 class AssistantChatRequest(BaseModel):
     message: str
     conversation_id: Optional[uuid.UUID] = None
+    page_context: Optional[dict] = None
+
+
+class AssistantContextRequest(BaseModel):
+    page_context: Optional[dict] = None
 
 
 class AssistantUndoRequest(BaseModel):
@@ -223,6 +228,21 @@ def delete_assistant_conversation(
         raise HTTPException(status_code=403, detail=str(exc))
 
 
+@router.post("/assistant/context-insights")
+def get_assistant_context_insights(
+    req: AssistantContextRequest,
+    user: dict | None = Depends(verify_jwt),
+    db: Session = Depends(get_db),
+):
+    _ = _actor_user_id(user)
+    try:
+        return ai_assistant_service.get_context_insights(
+            db, raw_page_context=req.page_context
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.post("/assistant/chat")
 def assistant_chat(
     req: AssistantChatRequest,
@@ -235,6 +255,7 @@ def assistant_chat(
             message=req.message,
             conversation_id=req.conversation_id,
             actor_user_id=_actor_user_id(user),
+            page_context=req.page_context,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -255,6 +276,7 @@ def assistant_chat_stream(
             message=req.message,
             conversation_id=req.conversation_id,
             actor_user_id=actor_id,
+            page_context=req.page_context,
         )
         return StreamingResponse(gen, media_type="text/event-stream")
     except PermissionError as exc:

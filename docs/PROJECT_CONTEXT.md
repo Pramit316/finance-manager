@@ -302,16 +302,19 @@ Next.js or Vite React may be used depending on which provides the simplest maint
 
 AI is not required for Phase 1 ingestion and is not used for balances, totals, or reconciliation.
 
-CURRENT DESIGN — optional Gemini access, Stage 1 only:
+Current assistant design:
 
 * The backend loads `GEMINI_API_KEY` and `GEMINI_MODEL` through `app/config.py`. The key is a `SecretStr` and is not exposed to the frontend.
 * The official `google-genai` SDK (pinned `3.7.0`) is wrapped by `backend/app/services/gemini_service.py`.
 * The default model is `gemini-4-hydrogen`. Google documents that model, and `gemini-3.5-flash-lite`, as available on the Gemini API free tier. `gemini-4-neon` and `gemini-4-carbon` are documented as paid-tier models and the service refuses to call them. Unknown models are also refused. There is no automatic switch to a paid model or to Vertex/enterprise mode.
-* Free-tier prompts may be used by Google to improve its products. The service therefore accepts explicitly synthetic prompts only and rejects personal financial data.
-* Statement parsing, categorisation, auditing, and correction workflows do not call Gemini yet.
-* A live model-list and connectivity check against this API key has not been verified. Rechecked after the key was reported as added: `backend/.env` still has no `GEMINI_API_KEY` line, and the connection script exits before any network call. Offline tests cover redaction, privacy refusal, and free-tier gating (`tests/test_gemini_service.py`, 13 passed).
+* Free-tier Gemini may only receive sanitized, non-sensitive intent-selection prompts. It must never receive transaction details, private financial summaries, plans, balances, or sensitive conversation history. Financial figures and analysis are produced locally from verified application services.
+* `backend/app/services/financial_context_service.py` composes income, spending, savings, plan/budget comparisons, trends, recurring commitments, account balances, and Financial Health reliability warnings by reusing `analytics` and existing models. Confirmed internal transfers remain excluded from income and expense calculations.
+* Conversational transaction writes remain disabled (`CONVERSATIONAL_WRITES_ENABLED = False`); both tool dispatch and confirmed-action execution enforce this. Standalone Financial Health preview/approval/rollback endpoints remain separate and available.
+* Local Ollama (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`) can provide private local interpretation when configured and reachable. Responses based only on deterministic tools are not represented as LLM-generated.
+* The shared assistant provider and floating widget are mounted under the authenticated `Layout`; dashboard, budget, transaction, and audit pages publish their current filters as page context. The dedicated `/assistant` route uses the full-page chat instead of rendering a duplicate floating panel.
+* `Account` currently has no user/owner column or account-owner association. Page-context account IDs are validated as active application accounts, but true per-user account ownership cannot be checked without an explicit data-model and migration decision; do not claim multi-tenant isolation.
 
-OpenAI is not integrated. Local Ollama is planned as a later provider for sensitive financial data and is not implemented.
+OpenAI is not integrated.
 
 ---
 

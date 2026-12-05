@@ -7,6 +7,7 @@ import { API } from '../config';
 import { authFetch } from '../lib/api';
 import { bsInputValue, bsToAd, currentBsMonthRange, pastBsMonthRange, formatDualDate } from '../lib/dateUtils';
 import { AnimatedNumber } from '../components/AnimatedNumber';
+import { usePageAssistantContext } from '../context/AssistantContext';
 
 const COLORS = ['#4f8ef7', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#f97316', '#6b7280'];
 
@@ -72,6 +73,17 @@ export const Dashboard: React.FC = () => {
   const [activePreset, setActivePreset] = useState('all');
   const [kindFilter, setKindFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
+
+  usePageAssistantContext({
+    page: 'dashboard',
+    all_time: !dateFrom && !dateTo,
+    account_id: accountId || undefined,
+    source: source || undefined,
+    date_from: dateFrom || undefined,
+    date_to: dateTo || undefined,
+    transaction_kind: kindFilter || undefined,
+    category: categoryFilter || undefined,
+  });
 
   const fetchAll = useCallback(async () => {
     const generation = ++requestGeneration.current;

@@ -2,9 +2,19 @@ import React from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import { LayoutDashboard, List, Upload, FileText, WalletCards, ShieldCheck, Bot, LogOut } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { AssistantProvider } from '../context/AssistantContext';
+import { FloatingAssistant } from './FloatingAssistant';
 import logo from '../assets/branding/fintrack f logo.png';
 
 export const Layout: React.FC = () => {
+  return (
+    <AssistantProvider>
+      <AuthenticatedLayout />
+    </AssistantProvider>
+  );
+};
+
+const AuthenticatedLayout: React.FC = () => {
   const { signOut, user } = useAuth();
 
   return (
@@ -66,6 +76,7 @@ export const Layout: React.FC = () => {
           <Outlet />
         </div>
       </main>
+      <FloatingAssistant />
     </div>
   );
 };

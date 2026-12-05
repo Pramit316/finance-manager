@@ -4,6 +4,7 @@ deterministic fallback, preview/confirm/revalidate/undo lifecycle, and user owne
 
 from __future__ import annotations
 
+import uuid
 from datetime import date
 from decimal import Decimal
 from unittest.mock import patch
@@ -17,10 +18,11 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.account import Account, AccountType
+from app.models.assistant import AssistantConversation, AssistantPendingAction
 from app.models.audit import AuditRevision
 from app.models.statement_import import ImportStatus, StatementImport, StatementSource
 from app.models.transaction import Transaction, TransactionKind
-from app.services import ai_assistant_service, ai_assistant_tools
+from app.services import ai_assistant_service, ai_assistant_tools, financial_context_service
 from app.services.gemini_service import (
     GeminiFunctionCallResult,
     GeminiQuotaError,
@@ -177,6 +179,89 @@ def test_privacy_filter_masks_entities_and_blocks_sensitive_dumps():
     assert acct_san.block_cloud is True
 
 
+def test_financial_context_reuses_verified_totals_and_validates_filters():
+    SessionLocal = _setup_test_db()
+    db = SessionLocal()
+    try:
+        nabil, _, _, _, _, _ = _seed_sample_data(db)
+        today = date.today()
+        context = financial_context_service.build_financial_context(
+            db,
+            raw_page_context={
+                "page": "transactions",
+                "account_id": str(nabil.id),
+                "date_from": today.isoformat(),
+                "date_to": today.isoformat(),
+            },
+        )
+        assert context["summary"]["total_spending"] == Decimal("3250.00")
+        assert context["summary"]["internal_transfers"] == Decimal("5000.00")
+        assert context["financial_health"]["unknown_transaction_count"] == 1
+        assert not context["financial_health"]["is_reliable"]
+        assert any("unknown classification" in warning for warning in context["financial_health"]["reliability_warnings"])
+
+        all_time_context = financial_context_service.build_financial_context(
+            db, raw_page_context={"page": "dashboard", "all_time": True}
+        )
+        assert all_time_context["period_label"] == "All time"
+        assert all_time_context["summary"]["total_spending"] == Decimal("3250.00")
+        monthly_comparison = ai_assistant_tools.tool_compare_spending_periods(
+            db, args={}, page_context={"page": "dashboard", "all_time": True}
+        )
+        assert monthly_comparison["period_label"] != "All time"
+
+        expense_context = financial_context_service.build_financial_context(
+            db,
+            raw_page_context={
+                "account_id": str(nabil.id),
+                "date_from": today.isoformat(),
+                "date_to": today.isoformat(),
+                "transaction_kind": "EXPENSE",
+                "min_amount": "1000",
+            },
+        )
+        assert expense_context["summary"]["total_spending"] == Decimal("2500.00")
+
+        income_context = financial_context_service.build_financial_context(
+            db,
+            raw_page_context={
+                "account_id": str(nabil.id),
+                "date_from": today.isoformat(),
+                "date_to": today.isoformat(),
+                "transaction_kind": "INCOME",
+            },
+        )
+        assert income_context["summary"]["total_spending"] == Decimal("0.00")
+
+        for invalid_context in (
+            {"account_id": "not-a-uuid"},
+            {"transaction_kind": "NOT_A_KIND"},
+            {"date_from": "2026-02-30"},
+        ):
+            try:
+                financial_context_service.build_financial_context(
+                    db, raw_page_context=invalid_context
+                )
+                assert False, "Expected invalid page context to be rejected"
+            except ValueError:
+                pass
+
+        with (
+            patch.object(settings, "SUPABASE_URL", ""),
+            patch.object(settings, "SUPABASE_JWKS_URL", ""),
+            patch.object(settings, "SUPABASE_JWT_SECRET", ""),
+            TestClient(app) as client,
+        ):
+            response = client.post(
+                "/api/ai/assistant/context-insights",
+                json={"page_context": {"account_id": "not-a-uuid"}},
+            )
+            assert response.status_code == 400
+    finally:
+        db.close()
+        app.dependency_overrides.clear()
+
+
 def test_gemini_function_calling_never_receives_db_results_and_handles_quota_region():
     SessionLocal = _setup_test_db()
     db = SessionLocal()
@@ -203,20 +288,19 @@ def test_gemini_function_calling_never_receives_db_results_and_handles_quota_reg
             patch("app.services.gemini_service.GeminiService.select_tool_call", fake_select_tool_call),
         ):
             with TestClient(app) as client:
-                # 1. Gemini receives scrubbed prompt (without "Bhatbhateni") and is called only once
+                # 1. Gemini receives only the question, never database summaries.
                 res = client.post(
                     "/api/ai/assistant/chat",
-                    json={"message": "Categorise all Bhatbhateni payments as groceries."},
+                    json={"message": "Review my spending trends."},
                 )
                 assert res.status_code == 200
                 body = res.json()
                 assert len(captured_prompts) == 1
-                assert "Bhatbhateni" not in captured_prompts[0]
+                assert "3250" not in captured_prompts[0]
                 meta = body["assistant_message"]["metadata"]
-                assert meta["result"]["kind"] == "write_preview"
-                assert meta["result"]["total_affected"] >= 2
-                # Verify attacker-id was NOT stored on pending action
-                pending_id = meta["pending_action_id"]
+                assert meta["result"]["kind"] == "writes_disabled"
+                assert "pending_action_id" not in meta
+                assert db.query(AssistantPendingAction).count() == 0
 
         # 2. Quota & Region errors degrade gracefully to local deterministic intent parser
         with (
@@ -258,7 +342,7 @@ def test_gemini_function_calling_never_receives_db_results_and_handles_quota_reg
         app.dependency_overrides.clear()
 
 
-def test_end_to_end_read_preview_confirm_revalidate_and_undo_commands():
+def test_read_only_chat_rejects_mutations_and_preserves_conversation_history():
     SessionLocal = _setup_test_db()
     db = SessionLocal()
     try:
@@ -273,59 +357,46 @@ def test_end_to_end_read_preview_confirm_revalidate_and_undo_commands():
             patch.object(settings, "GEMINI_API_KEY", settings.GEMINI_API_KEY.__class__("")),
         ):
             with TestClient(app) as client:
-                # 1. Categorise Bhatbhateni -> Preview does NOT mutate DB
-                c_res = client.post(
+                # Financial questions use deterministic data-backed analysis.
+                overview = client.post(
                     "/api/ai/assistant/chat",
-                    json={"message": "Categorise all Bhatbhateni payments as groceries."},
-                ).json()
-                conv_id = c_res["conversation_id"]
-                pending_cat_id = c_res["assistant_message"]["metadata"]["pending_action_id"]
-                db.expire_all()
-                assert db.query(Transaction).filter(Transaction.id == bhat1_id).one().category is None
-
-                # Confirm applies update + records AuditRevision
-                conf_cat = client.post(f"/api/ai/assistant/actions/{pending_cat_id}/confirm")
-                assert conf_cat.status_code == 200
-                rev_cat_id = conf_cat.json()["primary_revision_id"]
-                db.expire_all()
-                reloaded_bhat = db.query(Transaction).filter(Transaction.id == bhat1_id).one()
-                assert reloaded_bhat.category == "Groceries"
-                assert reloaded_bhat.classification_source == "USER"
-
-                # 2. Delete zero-amount unknown transactions -> Preview -> Confirm -> Undo via natural command
-                del_res = client.post(
-                    "/api/ai/assistant/chat",
-                    json={"message": "Delete all unknown transactions with zero amounts.", "conversation_id": conv_id},
-                ).json()
-                pending_del_id = del_res["assistant_message"]["metadata"]["pending_action_id"]
-                assert str(zero_id) in del_res["assistant_message"]["metadata"]["result"]["deleted_transaction_ids"]
-
-                conf_del = client.post(f"/api/ai/assistant/actions/{pending_del_id}/confirm")
-                assert conf_del.status_code == 200
-                db.expire_all()
-                assert db.query(Transaction).filter(Transaction.id == zero_id).first() is None
-
-                # Undo the last transaction correction via natural language
-                undo_prev = client.post(
-                    "/api/ai/assistant/chat",
-                    json={"message": "Undo the last transaction correction.", "conversation_id": conv_id},
-                ).json()
-                pending_undo_id = undo_prev["assistant_message"]["metadata"]["pending_action_id"]
-                conf_undo = client.post(f"/api/ai/assistant/actions/{pending_undo_id}/confirm")
-                assert conf_undo.status_code == 200
-                db.expire_all()
-                assert db.query(Transaction).filter(Transaction.id == zero_id).first() is not None
-
-                # Direct undo endpoint also works on earlier category revision
-                direct_undo = client.post(
-                    f"/api/ai/assistant/undo/{rev_cat_id}",
-                    json={"conversation_id": conv_id},
+                    json={"message": "How am I doing financially this month?"},
                 )
-                assert direct_undo.status_code == 200
+                assert overview.status_code == 200
+                overview_body = overview.json()
+                conv_id = overview_body["conversation_id"]
+                assert overview_body["assistant_message"]["metadata"]["result"]["kind"] == "financial_analysis"
+                assert overview_body["assistant_message"]["metadata"]["result"]["metrics"][1]["value"] == "3250.00"
+
+                # Write requests are rejected and do not produce pending actions.
+                mutate = client.post(
+                    "/api/ai/assistant/chat",
+                    json={"message": "Categorise all Bhatbhateni payments as groceries.", "conversation_id": conv_id},
+                )
+                assert mutate.status_code == 200
+                assert "temporarily disabled" in mutate.json()["assistant_message"]["content"].lower()
+                assert db.query(AssistantPendingAction).count() == 0
+
+                # A legacy pending action cannot be confirmed through the API.
+                conv = db.query(AssistantConversation).filter(AssistantConversation.id == uuid.UUID(conv_id)).one()
+                pending = AssistantPendingAction(
+                    conversation_id=conv.id,
+                    user_id="local-development-user",
+                    action_type="DELETE_TRANSACTIONS",
+                    status="PENDING",
+                    target_ids=[str(zero_id)],
+                    params={},
+                    preview_snapshot={},
+                )
+                db.add(pending)
+                db.commit()
+                confirm = client.post(f"/api/ai/assistant/actions/{pending.id}/confirm")
+                assert confirm.status_code == 400
                 db.expire_all()
                 assert db.query(Transaction).filter(Transaction.id == bhat1_id).one().category is None
+                assert db.query(Transaction).filter(Transaction.id == zero_id).one().amount == Decimal("0.00")
 
-                # 3. Audit / Gmail gap check & duplicate merge preview
+                # Read-only audit inspection and stored chat history still work.
                 audit_res = client.post(
                     "/api/ai/assistant/chat",
                     json={"message": "Find transactions missing from Gmail sync.", "conversation_id": conv_id},
@@ -333,32 +404,10 @@ def test_end_to_end_read_preview_confirm_revalidate_and_undo_commands():
                 assert audit_res["assistant_message"]["metadata"]["result"]["kind"] == "audit_report"
                 assert audit_res["assistant_message"]["metadata"]["result"]["missing_from_gmail_count"] >= 1
 
-                dup_prev = client.post(
-                    "/api/ai/assistant/chat",
-                    json={"message": "Find and merge duplicate transactions.", "conversation_id": conv_id},
-                ).json()
-                assert dup_prev["assistant_message"]["metadata"]["result"]["kind"] == "write_preview"
-                pending_dup_id = dup_prev["assistant_message"]["metadata"]["pending_action_id"]
-                conf_dup = client.post(f"/api/ai/assistant/actions/{pending_dup_id}/confirm")
-                assert conf_dup.status_code == 200
-
-                # 4. Conversation history lists and reloads cleanly
                 hist = client.get("/api/ai/assistant/conversations").json()["conversations"]
                 assert any(c["id"] == conv_id for c in hist)
                 detail = client.get(f"/api/ai/assistant/conversations/{conv_id}").json()
-                assert len(detail["messages"]) >= 8
-
-                # 5. Revalidation rejects stale preview if transaction changed concurrently
-                stale_prev = client.post(
-                    "/api/ai/assistant/chat",
-                    json={"message": "Categorise all Bhatbhateni payments as shopping.", "conversation_id": conv_id},
-                ).json()
-                stale_pid = stale_prev["assistant_message"]["metadata"]["pending_action_id"]
-                tx_row = db.query(Transaction).filter(Transaction.id == bhat1_id).one()
-                tx_row.transaction_hash = "mutated-concurrently"
-                db.commit()
-                stale_conf = client.post(f"/api/ai/assistant/actions/{stale_pid}/confirm")
-                assert stale_conf.status_code == 400
+                assert len(detail["messages"]) >= 6
     finally:
         db.close()
         app.dependency_overrides.clear()
@@ -387,23 +436,35 @@ def test_assistant_enforces_user_ownership_and_rejects_unpermitted_tools():
             patch.object(settings, "SUPABASE_URL", "https://example.supabase.co"),
             patch.object(settings, "GEMINI_API_KEY", settings.GEMINI_API_KEY.__class__("")),
         ):
-            # User A creates a conversation & pending action
+            # User A owns a conversation and a legacy pending action.
             from app.auth import verify_jwt
 
             app.dependency_overrides[verify_jwt] = lambda: {"sub": "user-a"}
+            conv = AssistantConversation(user_id="user-a", title="Legacy action")
+            db.add(conv)
+            db.flush()
+            pending = AssistantPendingAction(
+                conversation_id=conv.id,
+                user_id="user-a",
+                action_type="DELETE_TRANSACTIONS",
+                status="PENDING",
+                target_ids=[],
+                params={},
+                preview_snapshot={},
+            )
+            db.add(pending)
+            db.commit()
+            conv_id = conv.id
+            pending_id = pending.id
+
             with TestClient(app) as client:
-                c_res = client.post(
-                    "/api/ai/assistant/chat",
-                    json={"message": "Categorise all Bhatbhateni payments as groceries."},
-                ).json()
-                conv_id = c_res["conversation_id"]
-                pending_id = c_res["assistant_message"]["metadata"]["pending_action_id"]
+                assert client.get(f"/api/ai/assistant/conversations/{conv_id}").status_code == 200
 
             # User B tries to read User A's conversation or confirm User A's action -> 403
             app.dependency_overrides[verify_jwt] = lambda: {"sub": "user-b"}
             with TestClient(app) as client:
                 assert client.get(f"/api/ai/assistant/conversations/{conv_id}").status_code == 403
-                assert client.post(f"/api/ai/assistant/actions/{pending_id}/confirm").status_code == 403
+                assert client.post(f"/api/ai/assistant/actions/{pending_id}/confirm").status_code == 400
                 assert client.get("/api/ai/assistant/conversations").json()["conversations"] == []
     finally:
         db.close()
@@ -483,7 +544,7 @@ def test_financial_health_conversation_flow_and_non_retryable_region_cache():
                 assert hi_res["assistant_message"]["metadata"]["tool_name"] is None
                 assert "FinTrack" in hi_res["assistant_message"]["content"]
 
-                # 2. Exact bug report phrasing -> must route to preview_bulk_audit_corrections, NEVER search_transactions
+                # 2. Apply requests are refused without creating conversational changes.
                 bug_res = client.post(
                     "/api/ai/assistant/chat",
                     json={
@@ -492,16 +553,16 @@ def test_financial_health_conversation_flow_and_non_retryable_region_cache():
                     },
                 ).json()
                 bug_meta = bug_res["assistant_message"]["metadata"]
-                assert bug_meta["tool_name"] == "preview_bulk_audit_corrections"
-                assert bug_meta["result"]["kind"] == "write_preview"
+                assert bug_meta["tool_name"] == "get_financial_health_summary"
+                assert "temporarily disabled" in bug_res["assistant_message"]["content"].lower()
 
-                # 3. "Apply all recommended changes in my financial checklist."
+                # 3. Alternative wording is also rejected.
                 rec_res = client.post(
                     "/api/ai/assistant/chat",
                     json={"message": "Apply all recommended changes in my financial checklist.", "conversation_id": conv_id},
                 ).json()
-                assert rec_res["assistant_message"]["metadata"]["tool_name"] == "preview_bulk_audit_corrections"
-                assert rec_res["assistant_message"]["metadata"]["result"]["kind"] == "write_preview"
+                assert rec_res["assistant_message"]["metadata"]["tool_name"] is None
+                assert "temporarily disabled" in rec_res["assistant_message"]["content"].lower()
 
                 # 4. "What issues did you find?" -> list_open_audit_findings
                 list_res = client.post(
@@ -512,18 +573,15 @@ def test_financial_health_conversation_flow_and_non_retryable_region_cache():
                 assert list_meta["tool_name"] == "list_open_audit_findings"
                 assert list_meta["result"]["total_count"] >= 4
 
-                # 5. "Fix the first three." -> previews at most 3 items, confirms, leaves manual/rest untouched
+                # 5. Contextual write commands stay read-only as well.
                 first3_res = client.post(
                     "/api/ai/assistant/chat",
                     json={"message": "Fix the first three.", "conversation_id": conv_id},
                 ).json()
                 f3_meta = first3_res["assistant_message"]["metadata"]
-                assert f3_meta["tool_name"] == "preview_bulk_audit_corrections"
-                assert f3_meta["result"]["total_affected"] == 3
-                p3_id = f3_meta["pending_action_id"]
-                conf3 = client.post(f"/api/ai/assistant/actions/{p3_id}/confirm")
-                assert conf3.status_code == 200
-                assert len(conf3.json()["revision_ids"]) == 3
+                assert f3_meta["tool_name"] is None
+                assert "temporarily disabled" in first3_res["assistant_message"]["content"].lower()
+                assert db.query(AuditRevision).count() == 0
 
                 # 6. "Why didn't you fix the others?" -> explain_audit_finding(explain_skipped=True)
                 why_res = client.post(
@@ -531,26 +589,22 @@ def test_financial_health_conversation_flow_and_non_retryable_region_cache():
                     json={"message": "Why didn't you fix the others?", "conversation_id": conv_id},
                 ).json()
                 assert why_res["assistant_message"]["metadata"]["tool_name"] == "explain_audit_finding"
-                assert "not auto-fixed" in why_res["assistant_message"]["content"].lower()
 
-                # 7. "Undo the changes." -> rolls back ALL 3 revisions from that batch!
+                # 7. Conversational rollback is refused.
                 undo_prev = client.post(
                     "/api/ai/assistant/chat",
                     json={"message": "Undo the changes.", "conversation_id": conv_id},
                 ).json()
-                assert undo_prev["assistant_message"]["metadata"]["tool_name"] == "preview_rollback"
-                u_pid = undo_prev["assistant_message"]["metadata"]["pending_action_id"]
-                u_conf = client.post(f"/api/ai/assistant/actions/{u_pid}/confirm")
-                assert u_conf.status_code == 200
-                assert len(u_conf.json()["revision_ids"]) == 3
+                assert undo_prev["assistant_message"]["metadata"]["tool_name"] is None
+                assert "temporarily disabled" in undo_prev["assistant_message"]["content"].lower()
 
-                # 8. "Delete unknown transactions with zero amounts."
+                # 8. Transaction deletes are also refused.
                 del_res = client.post(
                     "/api/ai/assistant/chat",
                     json={"message": "Delete unknown transactions with zero amounts.", "conversation_id": conv_id},
                 ).json()
-                assert del_res["assistant_message"]["metadata"]["tool_name"] == "preview_delete_transactions"
-                assert del_res["assistant_message"]["metadata"]["result"]["total_affected"] >= 1
+                assert del_res["assistant_message"]["metadata"]["tool_name"] is None
+                assert "temporarily disabled" in del_res["assistant_message"]["content"].lower()
 
                 # 9. Ambiguous / unsupported request -> asks for clarification, NEVER search_transactions
                 unk_res = client.post(
@@ -558,7 +612,7 @@ def test_financial_health_conversation_flow_and_non_retryable_region_cache():
                     json={"message": "Book me a flight to Pokhara tomorrow.", "conversation_id": conv_id},
                 ).json()
                 assert unk_res["assistant_message"]["metadata"]["tool_name"] is None
-                assert "rephrase" in unk_res["assistant_message"]["content"].lower() or "what i can do" in unk_res["assistant_message"]["content"].lower()
+                assert "try asking" in unk_res["assistant_message"]["content"].lower()
 
                 # 10. Streaming endpoint returns SSE status, delta, and done frames
                 stream_res = client.post(
@@ -599,7 +653,7 @@ def test_financial_health_conversation_flow_and_non_retryable_region_cache():
                 r2 = client.post("/api/ai/assistant/chat", json={"message": "Apply all recommended changes in my financial checklist."})
                 assert r2.status_code == 200
                 assert call_count["n"] == 1
-                assert r2.json()["assistant_message"]["metadata"]["tool_name"] == "preview_bulk_audit_corrections"
+                assert r2.json()["assistant_message"]["metadata"]["tool_name"] == "get_financial_health_summary"
 
                 # /api/ai/status reports connection_state == "unavailable"
                 st = client.get("/api/ai/status").json()
@@ -632,6 +686,7 @@ def test_financial_health_conversation_flow_and_non_retryable_region_cache():
                 ).json()
                 assert g_res["assistant_message"]["metadata"]["tool_name"] == "preview_bulk_audit_corrections"
                 assert g_res["assistant_message"]["metadata"]["interpreter_mode"] == "gemini (gemini-4-hydrogen)"
+                assert g_res["assistant_message"]["metadata"]["result"]["kind"] == "writes_disabled"
     finally:
         gemini_service.reset_runtime_state()
         db.close()

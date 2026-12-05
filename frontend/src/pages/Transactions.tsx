@@ -4,6 +4,7 @@ import NepaliDate from 'nepali-date-converter';
 import { API } from '../config';
 import { authFetch } from '../lib/api';
 import { currentBsMonthRange, pastBsMonthRange } from '../lib/dateUtils';
+import { usePageAssistantContext } from '../context/AssistantContext';
 
 const KIND_COLORS: Record<string, string> = {
   EXPENSE: '#ef4444',
@@ -99,6 +100,20 @@ export const Transactions: React.FC = () => {
   const [showManualForm, setShowManualForm] = useState(false);
   const [manual, setManual] = useState({ account_id: '', transaction_date: new Date().toISOString().slice(0, 10), description: '', amount: '', direction: 'EXPENSE', category: '', subcategory: '', merchant: '', payment_method: 'CASH', notes: '' });
   const [manualError, setManualError] = useState('');
+
+  usePageAssistantContext({
+    page: 'transactions',
+    all_time: !dateFrom && !dateTo,
+    account_id: accountId || undefined,
+    source: sourceFilter || undefined,
+    date_from: dateFrom || undefined,
+    date_to: dateTo || undefined,
+    transaction_kind: kindFilter || undefined,
+    category: categoryFilter || undefined,
+    search: search || undefined,
+    min_amount: minAmount || undefined,
+    max_amount: maxAmount || undefined,
+  });
 
   const handleBsChange = (val: string, isFrom: boolean) => {
     if (isFrom) setBsFrom(val); else setBsTo(val);

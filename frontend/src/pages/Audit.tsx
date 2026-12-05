@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiGet, apiPatch, apiPost } from '../lib/api';
+import { usePageAssistantContext } from '../context/AssistantContext';
 
 interface AiStatus {
   gemini: {
@@ -449,6 +450,13 @@ export function Audit() {
   const [severityFilter, setSeverityFilter] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+
+  usePageAssistantContext({
+    page: 'audit',
+    account_id: accountFilter || undefined,
+    date_from: dateFrom || undefined,
+    date_to: dateTo || undefined,
+  });
 
   // Grouping & selection
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});

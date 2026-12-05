@@ -21,6 +21,8 @@ No Gemini, OpenAI, or Ollama integration existed before Stage 1. Git history at 
 ## AI work
 
 * Stages 1–6: implemented (`gemini_service.py`, `statement_ai_parser.py`, `audit.py` models/migration, `audit_service.py`, `/api/ai/*`, `/api/audit/*`, and `frontend/src/pages/Audit.tsx`). Live Gemini synthetic check (`gemini-4-hydrogen`, `PONG`) and offline regression tests pass. See `AI_IMPLEMENTATION_PLAN.md` and `HANDOVER.md`.
+* Read-only financial analyst resume: the shared financial context, deterministic analysis tools, global authenticated-layout widget, page filters, and conversational write-disable guards are implemented. The dedicated `/assistant` page continues to use the same provider and full-page chat.
+* Account context validates that the ID belongs to an active account record, but per-user ownership cannot be checked because the current `Account` schema has no owner association. This is a known data-model limitation, not a verified ownership guarantee.
 
 ## Constraints
 

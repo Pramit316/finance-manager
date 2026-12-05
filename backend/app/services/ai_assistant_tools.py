@@ -22,9 +22,15 @@ from app.models.audit import AuditFinding, AuditRevision
 from app.models.gmail import GmailConnection, GmailMessage
 from app.models.statement_import import ReconciliationStatus, StatementImport, StatementSource
 from app.models.transaction import Transaction, TransactionKind
-from app.services import analytics, audit_service, classification
+from app.services import analytics, audit_service, classification, financial_context_service
 from app.services.deduplication import compute_transaction_hash
 from app.services.filter_service import apply_transaction_filters
+
+
+# Conversational write mutations are temporarily disabled while keeping all
+# implementation intact for future development. Standalone /audit corrections
+# remain fully functional.
+CONVERSATIONAL_WRITES_ENABLED = False
 
 
 ALLOWED_TOOL_NAMES: tuple[str, ...] = (
@@ -37,6 +43,14 @@ ALLOWED_TOOL_NAMES: tuple[str, ...] = (
     "calculate_expenses",
     "calculate_account_balance",
     "get_category_summary",
+    # Read-only Personal Financial Analyst tools
+    "analyze_financial_overview",
+    "analyze_financial_plan",
+    "compare_spending_periods",
+    "analyze_savings_and_cashflow",
+    "analyze_recurring_and_fixed_expenses",
+    "analyze_spending_opportunities",
+    # Write-preview tools (preserved for future use; gated by CONVERSATIONAL_WRITES_ENABLED)
     "preview_delete_transactions",
     "preview_update_category",
     "preview_update_transaction",
@@ -64,6 +78,12 @@ READ_ONLY_TOOLS: set[str] = {
     "calculate_expenses",
     "calculate_account_balance",
     "get_category_summary",
+    "analyze_financial_overview",
+    "analyze_financial_plan",
+    "compare_spending_periods",
+    "analyze_savings_and_cashflow",
+    "analyze_recurring_and_fixed_expenses",
+    "analyze_spending_opportunities",
     "get_financial_health_summary",
     "list_open_audit_findings",
     "get_audit_finding_details",
@@ -1591,6 +1611,489 @@ def tool_explain_audit_finding(
     return tool_get_audit_finding_details(db, args=args, context_refs=context_refs)
 
 
+# ── Read-Only Financial Analyst Tools ────────────────────────────────────────
+
+
+def _merge_page_ctx_with_args(
+    args: dict[str, Any], page_context: Optional[dict[str, Any]]
+) -> dict[str, Any]:
+    merged = dict(page_context or {})
+    if args.get("date_from") or args.get("date_to") or args.get("period"):
+        df, dt, _ = _resolve_date_period(args.get("period"), args.get("date_from"), args.get("date_to"))
+        if df:
+            merged["date_from"] = df.isoformat()
+        if dt:
+            merged["date_to"] = dt.isoformat()
+        merged.pop("year", None)
+        merged.pop("month", None)
+        merged["all_time"] = False
+    if args.get("year"):
+        merged["year"] = args["year"]
+    if args.get("month"):
+        merged["month"] = args["month"]
+    if args.get("account_id"):
+        merged["account_id"] = args["account_id"]
+    if args.get("category"):
+        merged["category"] = args["category"]
+    return merged
+
+
+def _reliability_footer(ctx: dict[str, Any]) -> str:
+    warnings = ctx["financial_health"]["reliability_warnings"]
+    if not warnings:
+        return ""
+    lines = ["\n**Data Reliability Note:**"]
+    for w in warnings:
+        lines.append(f"- {w}")
+    return "\n".join(lines)
+
+
+def _fmt_rs(val: Any) -> str:
+    return financial_context_service._fmt_rs(val)
+
+
+def tool_analyze_financial_overview(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    page_context: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    merged_ctx = _merge_page_ctx_with_args(args, page_context)
+    ctx = financial_context_service.build_financial_context(db, raw_page_context=merged_ctx)
+    s = ctx["summary"]
+    prev = ctx["previous_period"]
+    plan = ctx["plan_comparison"]
+    rec = ctx["recurring"]
+    cats = ctx["categories"][:4]
+
+    lines = [f"### Financial Summary ({ctx['period_label']})\n"]
+    lines.append(
+        f"- **Actual Income:** {_fmt_rs(s['total_income'])} · **Actual Expenses:** {_fmt_rs(s['total_spending'])} *(excluding internal transfers)*"
+    )
+    sav_rate_txt = f"{s['savings_rate']}%" if s["savings_rate"] is not None else "N/A"
+    lines.append(f"- **Net Savings:** {_fmt_rs(s['savings'])} (**Savings rate:** {sav_rate_txt})")
+    lines.append(f"- **Latest Combined Balance:** {_fmt_rs(ctx['accounts']['total_balance'])}")
+
+    if prev["total_spending"] > 0 and prev["spending_delta_pct"] is not None:
+        direction = "up" if prev["spending_delta"] > 0 else "down"
+        lines.append(
+            f"- **Compared with previous period:** Spending is {direction} **{abs(prev['spending_delta_pct'])}%** ({_fmt_rs(abs(prev['spending_delta']))})."
+        )
+
+    if plan.get("available"):
+        planned_cons = financial_context_service._d(plan.get("planned_consumption"))
+        actual_cons = financial_context_service._d(plan.get("actual_consumption"))
+        util = plan.get("budget_utilization")
+        util_txt = f"{util:.1f}%" if util is not None else "N/A"
+        lines.append(
+            f"- **Financial Plan:** Consumed {_fmt_rs(actual_cons)} of {_fmt_rs(planned_cons)} planned ({util_txt} overall utilization)."
+        )
+
+    if s.get("projected_month_spending_estimate") is not None:
+        lines.append(
+            f"- **Estimated Month-End Spending *(projection based on {ctx['days_elapsed']}/{ctx['days_in_month']} days)*:** {_fmt_rs(s['projected_month_spending_estimate'])}"
+        )
+
+    if cats:
+        top_str = ", ".join(f"{c['category']} ({_fmt_rs(c['amount'])})" for c in cats[:3])
+        lines.append(f"- **Top Categories:** {top_str}")
+
+    if rec["estimated_upcoming_total"] > 0:
+        lines.append(
+            f"- **Estimated Upcoming Recurring Bills:** ~{_fmt_rs(rec['estimated_upcoming_total'])} across {len(rec['upcoming_commitments'])} expected item(s)."
+        )
+
+    footer = _reliability_footer(ctx)
+    if footer:
+        lines.append(footer)
+
+    return {
+        "tool": "analyze_financial_overview",
+        "kind": "financial_analysis",
+        "period_label": ctx["period_label"],
+        "metrics": [
+            {"label": "Actual Income", "value": f"{s['total_income']:.2f}", "note": "Actual"},
+            {"label": "Actual Expenses", "value": f"{s['total_spending']:.2f}", "note": "Actual"},
+            {"label": "Net Savings", "value": f"{s['savings']:.2f}", "note": f"Rate: {sav_rate_txt}"},
+            {"label": "Latest Balance", "value": f"{ctx['accounts']['total_balance']:.2f}", "note": "Verified"},
+        ],
+        "categories": [
+            {"category": c["category"], "total": f"{c['amount']:.2f}", "percentage": c["percentage"]}
+            for c in ctx["categories"][:8]
+        ],
+        "follow_up_suggestions": [
+            "Analyse my financial plan.",
+            "Compare my spending this month with last month.",
+            "Where am I spending unnecessarily?",
+            "What should I focus on next month?",
+        ],
+        "message": "\n".join(lines),
+    }
+
+
+def tool_analyze_financial_plan(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    page_context: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    merged_ctx = _merge_page_ctx_with_args(args, page_context)
+    if (
+        page_context
+        and page_context.get("all_time")
+        and not any(args.get(key) for key in ("period", "date_from", "date_to", "year", "month"))
+    ):
+        today = date.today()
+        merged_ctx.update({
+            "all_time": False,
+            "year": today.year,
+            "month": today.month,
+            "date_from": today.replace(day=1).isoformat(),
+            "date_to": today.isoformat(),
+        })
+    ctx = financial_context_service.build_financial_context(db, raw_page_context=merged_ctx)
+    plan = ctx["plan_comparison"]
+    alerts = ctx["budget_alerts"]
+
+    if not plan.get("available"):
+        s = ctx["summary"]
+        return {
+            "tool": "analyze_financial_plan",
+            "kind": "financial_analysis",
+            "period_label": ctx["period_label"],
+            "metrics": [
+                {"label": "Actual Income", "value": f"{s['total_income']:.2f}", "note": "Actual"},
+                {"label": "Actual Expenses", "value": f"{s['total_spending']:.2f}", "note": "Actual"},
+            ],
+            "follow_up_suggestions": ["How am I doing financially this month?", "Which spending categories should I review?"],
+            "message": (
+                f"No saved **Monthly Financial Plan** exists for **{ctx['period_label']}**.\n\n"
+                f"Your actual income so far is **{_fmt_rs(s['total_income'])}** and actual spending is **{_fmt_rs(s['total_spending'])}**. "
+                "You can create a plan on the **Monthly Plan** page to track category budgets and savings targets."
+                + _reliability_footer(ctx)
+            ),
+        }
+
+    planned_cons = financial_context_service._d(plan["planned_consumption"])
+    actual_cons = financial_context_service._d(plan["actual_consumption"])
+    remaining = planned_cons - actual_cons
+    util = plan.get("budget_utilization")
+
+    lines = [f"### Financial Plan Analysis ({ctx['period_label']})\n"]
+    lines.append(
+        f"- **Income:** Actual {_fmt_rs(plan['actual_income'])} vs Planned {_fmt_rs(plan['expected_income'])}"
+    )
+    lines.append(
+        f"- **Consumption Spending:** Actual {_fmt_rs(actual_cons)} vs Planned {_fmt_rs(planned_cons)} "
+        f"(**Remaining:** {_fmt_rs(remaining)})"
+    )
+    if util is not None:
+        lines.append(f"- **Overall Plan Utilisation:** {util:.1f}%")
+    lines.append(
+        f"- **Planned Saving:** {_fmt_rs(plan['planned_saving'])} · **Actual Remaining Cash Flow:** {_fmt_rs(plan['actual_remaining'])}"
+    )
+
+    if ctx["summary"].get("projected_month_spending_estimate") is not None:
+        proj = ctx["summary"]["projected_month_spending_estimate"]
+        on_track = "within" if proj <= planned_cons else "above"
+        lines.append(
+            f"- **Budget Pace *(Estimate)*:** At your current daily pace, projected month-end spending is ~{_fmt_rs(proj)} ({on_track} your {_fmt_rs(planned_cons)} consumption budget)."
+        )
+
+    if alerts["over_budget"]:
+        over_txt = ", ".join(
+            f"{c['category']} (+{_fmt_rs(abs(financial_context_service._d(c['difference'])))})"
+            for c in alerts["over_budget"][:4]
+        )
+        lines.append(f"- **Over Plan:** {over_txt}")
+    if alerts["near_limit"]:
+        near_txt = ", ".join(f"{c['category']} ({c['utilization']:.0f}%)" for c in alerts["near_limit"][:4])
+        lines.append(f"- **Approaching Limit (>=80%):** {near_txt}")
+    if alerts["unplanned"]:
+        unpl_txt = ", ".join(f"{c['category']} ({_fmt_rs(c['actual'])})" for c in alerts["unplanned"][:4])
+        lines.append(f"- **Unplanned Categories:** {unpl_txt}")
+
+    footer = _reliability_footer(ctx)
+    if footer:
+        lines.append(footer)
+
+    plan_rows = [
+        {
+            "category": c["category"],
+            "planned": f"{financial_context_service._d(c['planned']):.2f}",
+            "actual": f"{financial_context_service._d(c['actual']):.2f}",
+            "remaining": f"{financial_context_service._d(c['difference']):.2f}",
+            "utilization": round(c["utilization"], 1) if c.get("utilization") is not None else None,
+            "status": c["status"],
+        }
+        for c in (plan.get("categories") or [])[:12]
+    ]
+
+    return {
+        "tool": "analyze_financial_plan",
+        "kind": "plan_analysis",
+        "period_label": ctx["period_label"],
+        "metrics": [
+            {"label": "Planned Spending", "value": f"{planned_cons:.2f}", "note": "Plan"},
+            {"label": "Actual Spending", "value": f"{actual_cons:.2f}", "note": "Actual"},
+            {"label": "Remaining Budget", "value": f"{remaining:.2f}", "note": "Remaining"},
+            {"label": "Actual Saving", "value": f"{financial_context_service._d(plan['actual_remaining']):.2f}", "note": "Actual"},
+        ],
+        "plan_categories": plan_rows,
+        "follow_up_suggestions": [
+            "Where am I spending unnecessarily?",
+            "Compare my spending this month with last month.",
+            "What should I focus on next month?",
+        ],
+        "message": "\n".join(lines),
+    }
+
+
+def tool_compare_spending_periods(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    page_context: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    merged_ctx = _merge_page_ctx_with_args(args, page_context)
+    if (
+        page_context
+        and page_context.get("all_time")
+        and not any(args.get(key) for key in ("period", "date_from", "date_to"))
+    ):
+        today = date.today()
+        merged_ctx.update({
+            "all_time": False,
+            "date_from": today.replace(day=1).isoformat(),
+            "date_to": today.isoformat(),
+        })
+    ctx = financial_context_service.build_financial_context(db, raw_page_context=merged_ctx)
+    s = ctx["summary"]
+    prev = ctx["previous_period"]
+    changes = ctx["category_changes"]
+
+    lines = [f"### Period Comparison ({ctx['period_label']})\n"]
+    lines.append(f"- **Current Actual Spending:** {_fmt_rs(s['total_spending'])}")
+    lines.append(f"- **Previous Equivalent Period Spending:** {_fmt_rs(prev['total_spending'])}")
+    if prev["spending_delta_pct"] is not None:
+        word = "increased" if prev["spending_delta"] > 0 else "decreased"
+        lines.append(
+            f"- **Net Change:** Spending {word} by **{_fmt_rs(abs(prev['spending_delta']))}** ({abs(prev['spending_delta_pct'])}%)."
+        )
+
+    increases = [c for c in changes if financial_context_service._d(c["difference"]) > 0][:4]
+    decreases = [c for c in changes if financial_context_service._d(c["difference"]) < 0][:3]
+    if increases:
+        lines.append("\n**Main Drivers of Higher Spending:**")
+        for c in increases:
+            lines.append(
+                f"- **{c['category']}**: +{_fmt_rs(c['difference'])} (now {_fmt_rs(c['current'])} vs {_fmt_rs(c['previous'])})"
+            )
+    if decreases:
+        lines.append("\n**Categories Where Spending Dropped:**")
+        for c in decreases:
+            lines.append(
+                f"- **{c['category']}**: -{_fmt_rs(abs(financial_context_service._d(c['difference'])))} (now {_fmt_rs(c['current'])})"
+            )
+
+    footer = _reliability_footer(ctx)
+    if footer:
+        lines.append(footer)
+
+    return {
+        "tool": "compare_spending_periods",
+        "kind": "financial_analysis",
+        "period_label": ctx["period_label"],
+        "metrics": [
+            {"label": "Current Spending", "value": f"{s['total_spending']:.2f}", "note": "Actual"},
+            {"label": "Previous Spending", "value": f"{prev['total_spending']:.2f}", "note": "Actual"},
+            {"label": "Difference", "value": f"{prev['spending_delta']:.2f}", "note": f"{prev['spending_delta_pct'] or 0}%"},
+        ],
+        "follow_up_suggestions": [
+            "Which spending categories should I review?",
+            "What are my largest recurring expenses?",
+            "Analyse my financial plan.",
+        ],
+        "message": "\n".join(lines),
+    }
+
+
+def tool_analyze_savings_and_cashflow(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    page_context: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    merged_ctx = _merge_page_ctx_with_args(args, page_context)
+    ctx = financial_context_service.build_financial_context(db, raw_page_context=merged_ctx)
+    s = ctx["summary"]
+    prev = ctx["previous_period"]
+    plan = ctx["plan_comparison"]
+
+    lines = [f"### Savings & Cash Flow ({ctx['period_label']})\n"]
+    sav_rate_txt = f"{s['savings_rate']}%" if s["savings_rate"] is not None else "N/A (no recorded income yet)"
+    lines.append(f"- **Net Savings / Cash Flow:** **{_fmt_rs(s['savings'])}** (**Savings Rate:** {sav_rate_txt})")
+    lines.append(f"- **Actual Income:** {_fmt_rs(s['total_income'])} · **Actual Expenses:** {_fmt_rs(s['total_spending'])}")
+    if s["internal_transfers"] > 0:
+        lines.append(f"- **Internal Transfers Excluded:** {_fmt_rs(s['internal_transfers'])} *(kept out of income/spending)*")
+
+    if prev["savings_rate"] is not None and prev["savings_rate_delta"] is not None:
+        trend_word = "improved" if prev["savings_rate_delta"] >= 0 else "decreased"
+        lines.append(
+            f"- **Savings Rate Trend:** {trend_word} by {abs(prev['savings_rate_delta'])} percentage points vs previous period ({prev['savings_rate']}%)."
+        )
+
+    if plan.get("available"):
+        lines.append(f"- **Planned Saving Target:** {_fmt_rs(plan['planned_saving'])}")
+
+    footer = _reliability_footer(ctx)
+    if footer:
+        lines.append(footer)
+
+    return {
+        "tool": "analyze_savings_and_cashflow",
+        "kind": "financial_analysis",
+        "period_label": ctx["period_label"],
+        "metrics": [
+            {"label": "Actual Income", "value": f"{s['total_income']:.2f}", "note": "Actual"},
+            {"label": "Actual Spending", "value": f"{s['total_spending']:.2f}", "note": "Actual"},
+            {"label": "Net Savings", "value": f"{s['savings']:.2f}", "note": f"Rate: {sav_rate_txt}"},
+        ],
+        "follow_up_suggestions": [
+            "How am I doing financially this month?",
+            "Where am I spending unnecessarily?",
+            "What should I focus on next month?",
+        ],
+        "message": "\n".join(lines),
+    }
+
+
+def tool_analyze_recurring_and_fixed_expenses(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    page_context: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    merged_ctx = _merge_page_ctx_with_args(args, page_context)
+    ctx = financial_context_service.build_financial_context(db, raw_page_context=merged_ctx)
+    rec = ctx["recurring"]
+
+    lines = [f"### Fixed, Variable & Recurring Expenses ({ctx['period_label']})\n"]
+    lines.append(
+        f"- **Estimated Fixed / Recurring Spending:** {_fmt_rs(rec['fixed_spending'])} · **Variable Spending:** {_fmt_rs(rec['variable_spending'])}"
+    )
+
+    if rec["recurring_items"]:
+        lines.append("\n**Largest Detected Recurring Expenses *(from multi-month history)*:**")
+        for r in rec["recurring_items"][:6]:
+            tag = "Fixed" if r["is_fixed"] else "Recurring Variable"
+            lines.append(
+                f"- **{r['name']}** ({r['category']}, {tag}): avg **{_fmt_rs(r['average_amount'])}** ({r['months_count']} months, last {_fmt_rs(r['last_amount'])} on {r['last_date']})"
+            )
+    else:
+        lines.append("\nNo multi-month recurring expenses were detected across the past 120 days.")
+
+    if rec["upcoming_commitments"]:
+        lines.append("\n**Estimated Upcoming Recurring Commitments *(not yet paid this month)*:**")
+        for u in rec["upcoming_commitments"][:5]:
+            lines.append(f"- **{u['name']}**: ~{_fmt_rs(u['estimated_amount'])} (last paid {u['last_paid_date']})")
+
+    footer = _reliability_footer(ctx)
+    if footer:
+        lines.append(footer)
+
+    return {
+        "tool": "analyze_recurring_and_fixed_expenses",
+        "kind": "financial_analysis",
+        "period_label": ctx["period_label"],
+        "metrics": [
+            {"label": "Fixed Recurring", "value": f"{rec['fixed_spending']:.2f}", "note": "Estimate"},
+            {"label": "Variable Spending", "value": f"{rec['variable_spending']:.2f}", "note": "Actual"},
+            {"label": "Upcoming Bills (Est.)", "value": f"{rec['estimated_upcoming_total']:.2f}", "note": "Estimate"},
+        ],
+        "follow_up_suggestions": [
+            "Can I stay within my monthly budget?",
+            "How am I doing financially this month?",
+            "Where am I spending unnecessarily?",
+        ],
+        "message": "\n".join(lines),
+    }
+
+
+def tool_analyze_spending_opportunities(
+    db: Session,
+    *,
+    args: dict[str, Any],
+    page_context: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    merged_ctx = _merge_page_ctx_with_args(args, page_context)
+    ctx = financial_context_service.build_financial_context(db, raw_page_context=merged_ctx)
+    alerts = ctx["budget_alerts"]
+    cats = ctx["categories"]
+    changes = [c for c in ctx["category_changes"] if financial_context_service._d(c["difference"]) > 0]
+    health = ctx["financial_health"]
+
+    lines = [f"### Categories to Review & Next-Month Focus ({ctx['period_label']})\n"]
+
+    found_any = False
+    if alerts["over_budget"]:
+        found_any = True
+        lines.append("**1. Categories Exceeding Your Financial Plan:**")
+        for c in alerts["over_budget"][:4]:
+            over_by = abs(financial_context_service._d(c["difference"]))
+            lines.append(f"- **{c['category']}**: {_fmt_rs(c['actual'])} spent vs {_fmt_rs(c['planned'])} planned (**+{_fmt_rs(over_by)} over**)")
+
+    if alerts["unplanned"]:
+        found_any = True
+        lines.append("\n**2. Unplanned Spending Categories:**")
+        for c in alerts["unplanned"][:4]:
+            lines.append(f"- **{c['category']}**: {_fmt_rs(c['actual'])} spent without a budget allocation")
+
+    if changes:
+        found_any = True
+        lines.append("\n**3. Largest Increases vs Previous Period:**")
+        for c in changes[:3]:
+            lines.append(f"- **{c['category']}**: up +{_fmt_rs(c['difference'])} to {_fmt_rs(c['current'])}")
+
+    uncat = next((c for c in cats if c["category"] in ("Uncategorized", "Uncategorised", "Other")), None)
+    if uncat or health["unknown_transaction_count"] > 0:
+        found_any = True
+        lines.append(
+            f"\n**4. Uncategorised Spending:** {health['unknown_transaction_count']} unknown transaction(s)"
+            + (f" and {_fmt_rs(uncat['amount'])} in {uncat['category']}" if uncat else "")
+            + " — reviewing these on the **Transactions** or **Financial Health Check** page will sharpen next month's breakdown."
+        )
+
+    if not found_any:
+        top3 = cats[:3]
+        if top3:
+            lines.append("Your spending is currently within planned limits. Your highest-volume discretionary categories to watch are:")
+            for c in top3:
+                lines.append(f"- **{c['category']}**: {_fmt_rs(c['amount'])} ({c['percentage']}% of total spending)")
+        else:
+            lines.append("No spending anomalies or overspending patterns were detected in this period.")
+
+    footer = _reliability_footer(ctx)
+    if footer:
+        lines.append(footer)
+
+    return {
+        "tool": "analyze_spending_opportunities",
+        "kind": "financial_analysis",
+        "period_label": ctx["period_label"],
+        "categories": [
+            {"category": c["category"], "total": f"{c['amount']:.2f}", "percentage": c["percentage"]}
+            for c in cats[:8]
+        ],
+        "follow_up_suggestions": [
+            "Analyse my financial plan.",
+            "What are my largest recurring expenses?",
+            "Show me all uncategorised transactions.",
+        ],
+        "message": "\n".join(lines),
+    }
+
+
 def tool_preview_audit_correction(
     db: Session,
     *,
@@ -1958,6 +2461,11 @@ def execute_confirmed_action(
     actor_user_id: str,
 ) -> dict[str, Any]:
     """Revalidate pending targets against current DB state, execute atomically, and record AuditRevision."""
+    if not CONVERSATIONAL_WRITES_ENABLED:
+        raise ValueError(
+            "Conversational transaction edits and deletions are temporarily disabled. "
+            "Please apply changes on the Financial Health Check or Transactions page."
+        )
     if pending.user_id != actor_user_id:
         raise PermissionError("You do not have permission to confirm this action.")
     if pending.status != "PENDING":
@@ -2187,6 +2695,7 @@ def dispatch_tool(
     conversation_id: uuid.UUID,
     actor_user_id: str,
     context_refs: Optional[dict[str, Any]] = None,
+    page_context: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Validate tool name, strip untrusted user_id args, and execute the controlled tool."""
     if tool_name not in ALLOWED_TOOL_NAMES:
@@ -2195,6 +2704,34 @@ def dispatch_tool(
     # Never trust any user_id supplied by the LLM
     safe_args = {k: v for k, v in (args or {}).items() if k != "user_id"}
 
+    if not CONVERSATIONAL_WRITES_ENABLED and tool_name in WRITE_PREVIEW_TOOLS:
+        return {
+            "tool": tool_name,
+            "kind": "writes_disabled",
+            "follow_up_suggestions": [
+                "How am I doing financially this month?",
+                "Analyse my financial plan.",
+                "What Financial Health issues were found?",
+            ],
+            "message": (
+                "Conversational transaction modifications, deletions, merges, and rollbacks are temporarily disabled in the AI Assistant.\n\n"
+                "You can safely review and apply corrections from the **Financial Health Check** page (`/audit`) or edit transactions on the **Transactions** page (`/transactions`). "
+                "I can still analyse your spending, budgets, plans, and Financial Health findings in read-only mode!"
+            ),
+        }
+
+    if tool_name == "analyze_financial_overview":
+        return tool_analyze_financial_overview(db, args=safe_args, page_context=page_context)
+    if tool_name == "analyze_financial_plan":
+        return tool_analyze_financial_plan(db, args=safe_args, page_context=page_context)
+    if tool_name == "compare_spending_periods":
+        return tool_compare_spending_periods(db, args=safe_args, page_context=page_context)
+    if tool_name == "analyze_savings_and_cashflow":
+        return tool_analyze_savings_and_cashflow(db, args=safe_args, page_context=page_context)
+    if tool_name == "analyze_recurring_and_fixed_expenses":
+        return tool_analyze_recurring_and_fixed_expenses(db, args=safe_args, page_context=page_context)
+    if tool_name == "analyze_spending_opportunities":
+        return tool_analyze_spending_opportunities(db, args=safe_args, page_context=page_context)
     if tool_name == "search_transactions":
         return tool_search_transactions(db, args=safe_args)
     if tool_name == "get_uncategorised_transactions":
