@@ -12,3 +12,8 @@ at `/api/analytics/budget?year=YYYY&month=MM`.
 The React frontend provides Transactions manual entry and deletion
 confirmation, plus a Monthly Plan page. Arithmetic remains in the backend;
 the frontend renders API results.
+
+Optional Gemini access is a backend service (`app/services/gemini_service.py`)
+loaded from server environment variables. It is not wired into ingestion,
+reconciliation, analytics, or any frontend route. The API key is never returned
+by the API. Paid-tier Gemini models and non-synthetic prompts are rejected.

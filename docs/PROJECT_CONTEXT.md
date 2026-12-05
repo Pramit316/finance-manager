@@ -300,9 +300,18 @@ Next.js or Vite React may be used depending on which provides the simplest maint
 
 ## AI
 
-OpenAI API may be introduced in later phases.
+AI is not required for Phase 1 ingestion and is not used for balances, totals, or reconciliation.
 
-AI is not required for Phase 1 ingestion.
+CURRENT DESIGN — optional Gemini access, Stage 1 only:
+
+* The backend loads `GEMINI_API_KEY` and `GEMINI_MODEL` through `app/config.py`. The key is a `SecretStr` and is not exposed to the frontend.
+* The official `google-genai` SDK (pinned `3.7.0`) is wrapped by `backend/app/services/gemini_service.py`.
+* The default model is `gemini-4-hydrogen`. Google documents that model, and `gemini-3.5-flash-lite`, as available on the Gemini API free tier. `gemini-4-neon` and `gemini-4-carbon` are documented as paid-tier models and the service refuses to call them. Unknown models are also refused. There is no automatic switch to a paid model or to Vertex/enterprise mode.
+* Free-tier prompts may be used by Google to improve its products. The service therefore accepts explicitly synthetic prompts only and rejects personal financial data.
+* Statement parsing, categorisation, auditing, and correction workflows do not call Gemini yet.
+* A live model-list and connectivity check against this API key has not been verified. Rechecked after the key was reported as added: `backend/.env` still has no `GEMINI_API_KEY` line, and the connection script exits before any network call. Offline tests cover redaction, privacy refusal, and free-tier gating (`tests/test_gemini_service.py`, 13 passed).
+
+OpenAI is not integrated. Local Ollama is planned as a later provider for sensitive financial data and is not implemented.
 
 ---
 

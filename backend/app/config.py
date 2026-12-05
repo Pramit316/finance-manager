@@ -1,5 +1,5 @@
 import urllib.parse
-from pydantic import field_validator
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings
 from sqlalchemy.engine.url import make_url
 
@@ -81,12 +81,33 @@ class Settings(BaseSettings):
     GMAIL_ALLOWED_SENDER: str = "txn-alert@nabilbank.com"
     GMAIL_SYNC_BATCH_SIZE: int = 50
 
+    # Optional Gemini access. The key stays on the server and is never sent to the frontend.
+    # The default model is documented as free-tier. Paid-only models are rejected by the service.
+    GEMINI_API_KEY: SecretStr = SecretStr("")
+    GEMINI_MODEL: str = "gemini-4-hydrogen"
+    GEMINI_MAX_OUTPUT_TOKENS: int = 256
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
     @field_validator("DATABASE_URL", mode="after")
     @classmethod
     def sanitize_database_url(cls, v: str) -> str:
         return format_database_url(v)
+
+    @field_validator("GEMINI_MODEL", mode="before")
+    @classmethod
+    def normalize_gemini_model(cls, v: str) -> str:
+        model = str(v or "").strip()
+        if model.startswith("models/"):
+            model = model.split("/", 1)[1]
+        return model or "gemini-4-hydrogen"
+
+    @field_validator("GEMINI_MAX_OUTPUT_TOKENS")
+    @classmethod
+    def limit_gemini_output_tokens(cls, v: int) -> int:
+        if v < 1 or v > 8192:
+            raise ValueError("GEMINI_MAX_OUTPUT_TOKENS must be between 1 and 8192")
+        return v
 
     @property
     def cors_origins_list(self) -> list[str]:
